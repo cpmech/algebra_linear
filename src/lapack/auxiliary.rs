@@ -690,7 +690,7 @@ mod tests {
     /// `dlaev2`: the returned rotation must diagonalize the block, with the
     /// returned eigenvalues on the diagonal, and it must be a rotation.
     #[test]
-    fn dlaev2_returns_a_diagonalising_rotation() {
+    fn dlaev2_returns_a_diagonalizing_rotation() {
         let cases = [
             (2.0, 1.0, 2.0),
             (1.0, 0.0, 3.0),

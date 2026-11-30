@@ -531,7 +531,7 @@ mod tests {
     /// Only the requested triangle is written, so the factor has to be extracted
     /// from that triangle rather than read from the whole buffer.
     #[test]
-    fn zpotrf_factorises_both_triangles() {
+    fn zpotrf_factorizes_both_triangles() {
         let a = spd3();
         let n = 3;
 

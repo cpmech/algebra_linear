@@ -4,6 +4,13 @@ name: CI
 # built LAPACK and is therefore a local command, not a job here — see README.
 on: [push, pull_request]
 jobs:
+  spelling:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: American English
+        # lcov.info is coverage output, not source: the coverage job below writes it.
+        run: bash zscripts/check-american-english.bash --exclude lcov.info .
   test:
     runs-on: ubuntu-latest
     env:

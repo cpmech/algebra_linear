@@ -558,7 +558,7 @@ mod tests {
     }
 
     #[test]
-    fn dpotrf_factorises_a_spd_matrix() {
+    fn dpotrf_factorizes_a_spd_matrix() {
         // A = [[4,2],[2,3]] is symmetric positive definite.
         let mut a = vec![4.0, 2.0, 2.0, 3.0];
         dpotrf(&mut a, 2).unwrap();

@@ -39,7 +39,9 @@ declarations, re-exports and documentation; the C reference harness
   default.
 - **American English everywhere** — comments, docs, identifiers, test names, commit
   messages: `behavior`, `normalize`, `factorization`, `center`, `toward`. The
-  British variants are not used.
+  British variants are not used. CI runs
+  `bash zscripts/check-american-english.bash --exclude lcov.info .` as its own job; run it
+  before reporting work. `lcov.info` is coverage output, not source.
 - **Keep the tree rustfmt-clean** — `rustfmt.toml` holds the settings, so do not restate them here.
   CI enforces this.
 - **Keep `cargo clippy --all-targets` warning-free**, as a review requirement — CI does not run

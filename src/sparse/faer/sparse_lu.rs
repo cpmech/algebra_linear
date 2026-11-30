@@ -162,7 +162,7 @@ mod tests {
     /// `cargo test --release --lib bench_sparse_lu -- --ignored --nocapture`
     ///
     /// The matrix is the one a driver run factors every step: a 4x4x4 node lattice, three dofs per
-    /// node, every node coupled to its six neighbours through a full 3x3 block. 192 dofs, and the
+    /// node, every node coupled to its six neighbors through a full 3x3 block. 192 dofs, and the
     /// factorization is repeated, as the driver does for each accepted step.
     #[test]
     #[ignore]
@@ -179,7 +179,7 @@ mod tests {
             for j in 0..m {
                 for i in 0..m {
                     // every node owns three columns, one per component, and the block coupling connects
-                    // all three components of a node to all three of its neighbours
+                    // all three components of a node to all three of its neighbors
                     for _d in 0..3 {
                         let mut rows: Vec<usize> = Vec::new();
                         for dk in 0..3_i32 {
