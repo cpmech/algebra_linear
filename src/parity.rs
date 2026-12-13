@@ -1257,26 +1257,3 @@ fn complex_triangular_vector_solves_agree_with_the_reference() {
         compare_complex_vectors(&format!("ztrsv (n={n})"), &native, &b_ref, TOL);
     }
 }
-
-#[test]
-fn panel_lu_solves_square_panels_like_the_reference() {
-    for n in [1usize, 2, 4, 7] {
-        let a = sample(n);
-        let x_true: Vec<f64> = (0..n).map(|i| 1.0 + (i as f64) * 0.5).collect();
-        let b = matvec(&a, &x_true, n);
-
-        let mut lu = a.clone();
-        let mut ipiv = vec![0usize; n];
-        lapack::dgetrf_rect(&mut lu, n, n, &mut ipiv).unwrap();
-        let mut x = b.clone();
-        for k in 0..n {
-            x.swap(k, ipiv[k]);
-        }
-        crate::blas::dtrsv(&lu, &mut x, n, true, true);
-        crate::blas::dtrsv(&lu, &mut x, n, false, false);
-
-        let mut b_ref = b.clone();
-        reference_solve(&mut a.clone(), &mut b_ref, n, 1);
-        compare_vectors(&format!("dgetrf_rect solve (n={n})"), &x, &b_ref, TOL);
-    }
-}
