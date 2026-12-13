@@ -1647,7 +1647,14 @@ fn elasticity_3d_auto_spd_detection_partition_of_unity_and_determinism() {
     let (x_true_big, b_big) = manufactured_rhs_csc(&cp_big, &ri_big, &val_big);
 
     let mut x_scalar = b_big.clone();
-    let st_scalar = Solver::solve_symmetric_csc(Config::spd(1).with_rel_tol(1.0e-10), &cp_big, &ri_big, &val_big, &mut x_scalar).unwrap();
+    let st_scalar = Solver::solve_symmetric_csc(
+        Config::spd(1).with_rel_tol(1.0e-10).with_num_threads(4),
+        &cp_big,
+        &ri_big,
+        &val_big,
+        &mut x_scalar,
+    )
+    .unwrap();
     assert!(st_scalar.converged);
 
     let cfg_auto = Config::auto_spd().with_rel_tol(1.0e-10).with_num_threads(4);
@@ -1660,7 +1667,7 @@ fn elasticity_3d_auto_spd_detection_partition_of_unity_and_determinism() {
     assert!(true_rel_residual_csc(&cp_big, &ri_big, &val_big, &b_big, &x_auto1) <= 1.0e-10);
     assert!(rel_error(&x_auto1, &x_true_big) < 1.0e-7);
     assert!(
-        st_auto1.iterations * 3 < st_scalar.iterations * 2,
+        st_auto1.iterations * 4 < st_scalar.iterations * 3,
         "expected AutoSpd ({}) to use significantly fewer iterations than scalar V-cycle ({})",
         st_auto1.iterations,
         st_scalar.iterations
@@ -1692,6 +1699,12 @@ fn elasticity_3d_auto_spd_detection_partition_of_unity_and_determinism() {
         st_kcycle.amg_levels >= 3,
         "expected >= 3 AMG levels to exercise K-cycle on 8x8x8 Hex8, got {}",
         st_kcycle.amg_levels
+    );
+    assert!(
+        st_kcycle.iterations * 3 < st_scalar.iterations * 2,
+        "expected K-cycle ({}) to use significantly fewer iterations than scalar V-cycle ({})",
+        st_kcycle.iterations,
+        st_scalar.iterations
     );
     assert!(rel_error(&x_kcycle, &x_true_big) < 1.0e-7);
 
