@@ -6,6 +6,7 @@
 //! - Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed., Chapter 3.
 
 use super::error::{Error, Result};
+use super::parallel::{aligned_ranges, effective_threads_for_len, effective_threads_for_nnz, nnz_row_ranges, par_chunks_mut_ranges, par_map_ranges};
 
 /// Borrowed view of a square compressed sparse column (CSC) matrix.
 #[derive(Clone, Copy, Debug)]
@@ -359,6 +360,50 @@ impl CsrMatrix {
         }
     }
 
+    /// Computes `y = A * x` in parallel across up to `threads` scoped threads.
+    #[inline]
+    pub(crate) fn spmv_par(&self, x: &[f64], y: &mut [f64], threads: usize) {
+        let nt = effective_threads_for_nnz(self.nnz(), threads);
+        if nt <= 1 {
+            self.spmv(x, y);
+            return;
+        }
+        debug_assert_eq!(x.len(), self.ncols);
+        debug_assert_eq!(y.len(), self.nrows);
+        let ranges = nnz_row_ranges(&self.row_ptr, nt);
+        let row_ptr = &self.row_ptr;
+        let col_idx = &self.col_idx;
+        let values = &self.values;
+        par_chunks_mut_ranges(y, &ranges, |_idx, r0, r1, y_chunk| {
+            for (local, row) in (r0..r1).enumerate() {
+                let start = row_ptr[row];
+                let end = row_ptr[row + 1];
+                let cols = &col_idx[start..end];
+                let vals = &values[start..end];
+                let len = cols.len();
+
+                let mut s0 = 0.0;
+                let mut s1 = 0.0;
+                let mut s2 = 0.0;
+                let mut s3 = 0.0;
+                let mut k = 0;
+                while k + 4 <= len {
+                    s0 += vals[k] * x[cols[k] as usize];
+                    s1 += vals[k + 1] * x[cols[k + 1] as usize];
+                    s2 += vals[k + 2] * x[cols[k + 2] as usize];
+                    s3 += vals[k + 3] * x[cols[k + 3] as usize];
+                    k += 4;
+                }
+                let mut sum = (s0 + s1) + (s2 + s3);
+                while k < len {
+                    sum += vals[k] * x[cols[k] as usize];
+                    k += 1;
+                }
+                y_chunk[local] = sum;
+            }
+        });
+    }
+
     /// Computes `r = b - A * x` in a single pass over `A`.
     #[inline]
     pub(crate) fn residual(&self, b: &[f64], x: &[f64], r: &mut [f64]) {
@@ -394,6 +439,51 @@ impl CsrMatrix {
             }
             r[row] = b[row] - sum;
         }
+    }
+
+    /// Computes `r = b - A * x` in parallel across up to `threads` scoped threads.
+    #[inline]
+    pub(crate) fn residual_par(&self, b: &[f64], x: &[f64], r: &mut [f64], threads: usize) {
+        let nt = effective_threads_for_nnz(self.nnz(), threads);
+        if nt <= 1 {
+            self.residual(b, x, r);
+            return;
+        }
+        debug_assert_eq!(b.len(), self.nrows);
+        debug_assert_eq!(x.len(), self.ncols);
+        debug_assert_eq!(r.len(), self.nrows);
+        let ranges = nnz_row_ranges(&self.row_ptr, nt);
+        let row_ptr = &self.row_ptr;
+        let col_idx = &self.col_idx;
+        let values = &self.values;
+        par_chunks_mut_ranges(r, &ranges, |_idx, r0, r1, r_chunk| {
+            for (local, row) in (r0..r1).enumerate() {
+                let start = row_ptr[row];
+                let end = row_ptr[row + 1];
+                let cols = &col_idx[start..end];
+                let vals = &values[start..end];
+                let len = cols.len();
+
+                let mut s0 = 0.0;
+                let mut s1 = 0.0;
+                let mut s2 = 0.0;
+                let mut s3 = 0.0;
+                let mut k = 0;
+                while k + 4 <= len {
+                    s0 += vals[k] * x[cols[k] as usize];
+                    s1 += vals[k + 1] * x[cols[k + 1] as usize];
+                    s2 += vals[k + 2] * x[cols[k + 2] as usize];
+                    s3 += vals[k + 3] * x[cols[k + 3] as usize];
+                    k += 4;
+                }
+                let mut sum = (s0 + s1) + (s2 + s3);
+                while k < len {
+                    sum += vals[k] * x[cols[k] as usize];
+                    k += 1;
+                }
+                r_chunk[local] = b[row] - sum;
+            }
+        });
     }
 
     /// Computes `y = A^T * x` (for rectangular or square CSR matrices).
@@ -582,6 +672,95 @@ impl CsrMatrix {
     }
 }
 
+pub(crate) fn spmm_csr_par(a: &CsrMatrix, b: &CsrMatrix, threads: usize) -> CsrMatrix {
+    debug_assert_eq!(a.ncols, b.nrows);
+    let m = a.nrows;
+    let n = b.ncols;
+    if m == 0 || n == 0 || a.nnz() == 0 || b.nnz() == 0 {
+        return CsrMatrix::empty(m, n);
+    }
+
+    let nt = effective_threads_for_nnz(a.nnz().max(b.nnz()), threads).min(m);
+    if nt <= 1 {
+        return spmm_csr(a, b);
+    }
+
+    let ranges = nnz_row_ranges(&a.row_ptr, nt);
+    let parts: Vec<(Vec<usize>, Vec<u32>, Vec<f64>)> = par_map_ranges(&ranges, |r0, r1| {
+        let rows_in_chunk = r1 - r0;
+        let est = ((a.row_ptr[r1] - a.row_ptr[r0]) * 2).max(rows_in_chunk);
+        let mut row_lens = Vec::with_capacity(rows_in_chunk);
+        let mut col_idx = Vec::with_capacity(est);
+        let mut values = Vec::with_capacity(est);
+
+        let mut marker = vec![usize::MAX; n];
+        let mut acc = vec![0.0f64; n];
+        let mut active_cols: Vec<u32> = Vec::with_capacity(128);
+
+        for i in r0..r1 {
+            active_cols.clear();
+            let a_start = a.row_ptr[i];
+            let a_end = a.row_ptr[i + 1];
+            for ka in a_start..a_end {
+                let k = a.col_idx[ka] as usize;
+                let a_ik = a.values[ka];
+                if a_ik == 0.0 {
+                    continue;
+                }
+                let b_start = b.row_ptr[k];
+                let b_end = b.row_ptr[k + 1];
+                let b_cols = &b.col_idx[b_start..b_end];
+                let b_vals = &b.values[b_start..b_end];
+                for (&j_u32, &b_kj) in b_cols.iter().zip(b_vals.iter()) {
+                    let j = j_u32 as usize;
+                    if marker[j] != i {
+                        marker[j] = i;
+                        active_cols.push(j_u32);
+                        acc[j] = a_ik * b_kj;
+                    } else {
+                        acc[j] += a_ik * b_kj;
+                    }
+                }
+            }
+            active_cols.sort_unstable();
+            let before = col_idx.len();
+            for &j_u32 in &active_cols {
+                let v = acc[j_u32 as usize];
+                if v != 0.0 {
+                    col_idx.push(j_u32);
+                    values.push(v);
+                }
+            }
+            row_lens.push(col_idx.len() - before);
+        }
+
+        (row_lens, col_idx, values)
+    });
+
+    let total_nnz: usize = parts.iter().map(|p| p.1.len()).sum();
+    let mut row_ptr = Vec::with_capacity(m + 1);
+    let mut col_idx = Vec::with_capacity(total_nnz);
+    let mut values = Vec::with_capacity(total_nnz);
+    row_ptr.push(0);
+    for (row_lens, c, v) in parts {
+        let mut offset = col_idx.len();
+        for len in row_lens {
+            offset += len;
+            row_ptr.push(offset);
+        }
+        col_idx.extend_from_slice(&c);
+        values.extend_from_slice(&v);
+    }
+
+    CsrMatrix {
+        nrows: m,
+        ncols: n,
+        row_ptr,
+        col_idx,
+        values,
+    }
+}
+
 /// Single-pass Gustavson sparse matrix-matrix multiplication `C = A * B` in CSR format.
 ///
 /// Reference: Gustavson (1978), ACM TOMS 4(3):250–269.
@@ -677,6 +856,18 @@ pub(crate) fn dot(x: &[f64], y: &[f64]) -> f64 {
     sum
 }
 
+/// Computes the Euclidean dot product `x^T y` in parallel with deterministic fixed-order reduction.
+#[inline]
+pub(crate) fn dot_par(x: &[f64], y: &[f64], threads: usize) -> f64 {
+    let nt = effective_threads_for_len(x.len(), threads);
+    if nt <= 1 {
+        return dot(x, y);
+    }
+    let ranges = aligned_ranges(x.len(), nt, 64);
+    let partials = par_map_ranges(&ranges, |r0, r1| dot(&x[r0..r1], &y[r0..r1]));
+    partials.into_iter().sum()
+}
+
 /// Computes the Euclidean 2-norm `||x||_2` using Blue's overflow-safe scaling via `blas::dnrm2`.
 #[inline]
 pub(crate) fn norm2(x: &[f64]) -> f64 {
@@ -690,4 +881,18 @@ pub(crate) fn axpy(alpha: f64, x: &[f64], y: &mut [f64]) {
     for (yi, &xi) in y.iter_mut().zip(x.iter()) {
         *yi += alpha * xi;
     }
+}
+
+/// Computes `y[i] += alpha * x[i]` in parallel across up to `threads` scoped threads.
+#[inline]
+pub(crate) fn axpy_par(alpha: f64, x: &[f64], y: &mut [f64], threads: usize) {
+    let nt = effective_threads_for_len(y.len(), threads);
+    if nt <= 1 {
+        axpy(alpha, x, y);
+        return;
+    }
+    let ranges = aligned_ranges(y.len(), nt, 64);
+    par_chunks_mut_ranges(y, &ranges, |_idx, r0, r1, y_chunk| {
+        axpy(alpha, &x[r0..r1], y_chunk);
+    });
 }

@@ -415,6 +415,7 @@ fn poisson_2d_all_krylov_and_preconditioners() {
                 abs_tol: 1.0e-14,
                 max_iterations: 2_000,
                 equilibrate: false,
+                num_threads: 0,
             };
             let mut solver = Solver::new(cfg);
             solver.setup_symmetric_csc(&col_ptr, &row_idx, &values).unwrap();
@@ -536,6 +537,7 @@ fn kkt_zero_diagonal_saddle_point_gmres_and_bicgstab_ilutp() {
                 abs_tol: 1.0e-14,
                 max_iterations: 2_000,
                 equilibrate: false,
+                num_threads: 0,
             },
         ];
         for cfg in configs {
@@ -559,6 +561,7 @@ fn kkt_zero_diagonal_saddle_point_gmres_and_bicgstab_ilutp() {
             abs_tol: 1.0e-14,
             max_iterations: 500,
             equilibrate: false,
+            num_threads: 0,
         });
         pcg.setup_symmetric_csc(&col_ptr, &row_idx, &values).unwrap();
         let mut x = vec![0.0; b.len()];
@@ -706,6 +709,7 @@ fn error_paths_and_edge_cases() {
         abs_tol: 0.0,
         max_iterations: 1,
         equilibrate: false,
+        num_threads: 0,
     });
     tiny_cap.setup_symmetric_csc(&col_ptr, &row_idx, &values).unwrap();
     let (_, b) = manufactured_rhs_csc(&col_ptr, &row_idx, &values);
@@ -900,6 +904,7 @@ fn krylov_early_exits_breakdowns_and_nonconvergence() {
             abs_tol: 0.0,
             max_iterations: 200,
             equilibrate: false,
+            num_threads: 0,
         });
         s.setup_csc(&cp, &ri, &val).unwrap();
         let mut x_zero = vec![3.0; 16];
@@ -930,6 +935,7 @@ fn krylov_early_exits_breakdowns_and_nonconvergence() {
             abs_tol: 0.0,
             max_iterations: 1,
             equilibrate: false,
+            num_threads: 0,
         });
         s.setup_csc(&cp, &ri, &val).unwrap();
         assert!(matches!(s.solve(&b, &mut [0.0; 16]), Err(Error::NonConverged { .. })));
@@ -1004,6 +1010,7 @@ fn block_jacobi_general_sizes_and_amg_coarse_fallbacks() {
         abs_tol: 0.0,
         max_iterations: 500,
         equilibrate: false,
+        num_threads: 0,
     };
     let st = Solver::solve_symmetric_csc(cfg_fallback, &cp10, &ri10, &val10, &mut sol_ssor_coarse).unwrap();
     assert!(st.converged);
@@ -1021,7 +1028,136 @@ fn block_jacobi_general_sizes_and_amg_coarse_fallbacks() {
         abs_tol: 0.0,
         max_iterations: 50,
         equilibrate: false,
+        num_threads: 0,
     };
     let st_indef = Solver::solve_csc(cfg_indef, &cp_i, &ri_i, &val_i, &mut sol_indef).unwrap();
     assert!(st_indef.converged);
+}
+
+#[test]
+fn parallel_kernels_match_single_thread_and_stay_deterministic() {
+    use super::matrix::{CsrMatrix, CsrView, axpy, axpy_par, dot, dot_par, spmm_csr, spmm_csr_par};
+
+    // Build a 120x120 2D Poisson matrix (N = 14_400, nnz = 71_520 > MIN_PAR_NNZ = 65_536)
+    // so every parallel CSR, AMG (HybridSgs/L1Jacobi/Chebyshev), and SpMM branch executes.
+    let (cp, ri, val) = build_poisson_2d(120, 120, 1.0, 1.0);
+    let n = cp.len() - 1;
+    let (x_true, b) = manufactured_rhs_csc(&cp, &ri, &val);
+
+    // 1. spmm_csr_par matches spmm_csr bit-for-bit.
+    let csr = CsrMatrix::from_csr_view(CsrView::new(&cp, &ri, &val).unwrap());
+    let c_seq = spmm_csr(&csr, &csr);
+    let c_par = spmm_csr_par(&csr, &csr, 4);
+    assert_eq!(c_seq.row_ptr, c_par.row_ptr);
+    assert_eq!(c_seq.col_idx, c_par.col_idx);
+    assert_eq!(c_seq.values, c_par.values);
+
+    // 2. spmv_par and residual_par match sequential spmv/residual.
+    let mut y_seq = vec![0.0; n];
+    let mut y_par = vec![0.0; n];
+    csr.spmv(&x_true, &mut y_seq);
+    csr.spmv_par(&x_true, &mut y_par, 4);
+    assert_eq!(y_seq, y_par);
+
+    let mut r_seq = vec![0.0; n];
+    let mut r_par = vec![0.0; n];
+    csr.residual(&b, &x_true, &mut r_seq);
+    csr.residual_par(&b, &x_true, &mut r_par, 4);
+    assert_eq!(r_seq, r_par);
+
+    // 3. dot_par and axpy_par on length >= MIN_PAR_VEC (70_000).
+    let vn = 70_000;
+    let vx: Vec<f64> = (0..vn).map(|i| ((i as f64) * 0.013).sin()).collect();
+    let vy0: Vec<f64> = (0..vn).map(|i| ((i as f64) * 0.029).cos()).collect();
+    let d_seq = dot(&vx, &vy0);
+    let d_par = dot_par(&vx, &vy0, 4);
+    assert!((d_seq - d_par).abs() <= 1.0e-11 * d_seq.abs().max(1.0));
+    let mut vy_seq = vy0.clone();
+    let mut vy_par = vy0;
+    axpy(1.75, &vx, &mut vy_seq);
+    axpy_par(1.75, &vx, &mut vy_par, 4);
+    assert_eq!(vy_seq, vy_par);
+
+    // 4. PCG + SA-AMG with SymmetricGaussSeidel (HybridSgs), L1Jacobi, and Chebyshev smoothers
+    //    at 4 threads converge to the same solution and are bitwise deterministic across runs.
+    for smoother in [
+        AmgSmoother::SymmetricGaussSeidel,
+        AmgSmoother::L1Jacobi,
+        AmgSmoother::Chebyshev { degree: 2 },
+    ] {
+        let cfg = Config {
+            method: Method::Pcg,
+            preconditioner: Preconditioner::Amg(AmgParams {
+                smoother,
+                ..AmgParams::default()
+            }),
+            rel_tol: 1.0e-10,
+            abs_tol: 1.0e-14,
+            max_iterations: 500,
+            equilibrate: false,
+            num_threads: 4,
+        };
+        let mut x1 = b.clone();
+        let st1 = Solver::solve_symmetric_csc(cfg, &cp, &ri, &val, &mut x1).unwrap();
+        assert!(st1.converged);
+        assert!(rel_error(&x1, &x_true) < 1.0e-8);
+
+        let mut x2 = b.clone();
+        let st2 = Solver::solve_symmetric_csc(cfg, &cp, &ri, &val, &mut x2).unwrap();
+        assert_eq!(st1.iterations, st2.iterations);
+        assert_eq!(x1, x2, "parallel AMG solve with {smoother:?} must be bitwise deterministic");
+    }
+
+    // 5. Parallel Jacobi and BlockJacobi on length >= MIN_PAR_VEC (n = 70_002, block_size = 1, 2, 3, 4).
+    let bn = 70_002;
+    let mut b_cp = Vec::with_capacity(bn + 1);
+    let mut b_ri = Vec::with_capacity(bn);
+    let mut b_val = Vec::with_capacity(bn);
+    b_cp.push(0);
+    for i in 0..bn {
+        b_ri.push(i);
+        b_val.push(2.0 + (i % 7) as f64);
+        b_cp.push(i + 1);
+    }
+    let rhs_b: Vec<f64> = (0..bn).map(|i| (i % 13) as f64 - 6.0).collect();
+    for precond in [
+        Preconditioner::Jacobi,
+        Preconditioner::BlockJacobi { block_size: 1 },
+        Preconditioner::BlockJacobi { block_size: 2 },
+        Preconditioner::BlockJacobi { block_size: 3 },
+        Preconditioner::BlockJacobi { block_size: 4 },
+    ] {
+        let cfg_p = Config {
+            method: Method::Pcg,
+            preconditioner: precond,
+            rel_tol: 1.0e-12,
+            abs_tol: 1.0e-14,
+            max_iterations: 20,
+            equilibrate: false,
+            num_threads: 4,
+        };
+        let mut x_p = rhs_b.clone();
+        let st_p = Solver::solve_symmetric_csc(cfg_p, &b_cp, &b_ri, &b_val, &mut x_p).unwrap();
+        assert!(st_p.converged);
+        for i in 0..bn {
+            assert!((x_p[i] - rhs_b[i] / b_val[i]).abs() < 1.0e-11);
+        }
+    }
+
+    // 6. Parallel HybridSgs V-cycle operator symmetry check: <M^{-1} u, v> == <u, M^{-1} v>.
+    let amg = super::precond_amg::AmgPrecond::setup(&csr, AmgParams::default(), 4).unwrap();
+    let u: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.19).sin()).collect();
+    let v: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.37).cos()).collect();
+    let mut mu = vec![0.0; n];
+    let mut mv = vec![0.0; n];
+    let mut scratch = vec![0.0; amg.scratch_len()];
+    use super::precond_basic::PrecondOp;
+    amg.apply(&csr, &u, &mut mu, &mut scratch, 4);
+    amg.apply(&csr, &v, &mut mv, &mut scratch, 4);
+    let lhs = dot(&mu, &v);
+    let rhs_dot = dot(&u, &mv);
+    assert!(
+        (lhs - rhs_dot).abs() <= 1.0e-12 * lhs.abs().max(1.0),
+        "HybridSgs AMG V-cycle must be symmetric: lhs={lhs:.15e}, rhs={rhs_dot:.15e}"
+    );
 }

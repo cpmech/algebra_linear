@@ -18,7 +18,8 @@
 //!   [`crate::lapack::dgetrf`]) at `n_coarse <= coarse_size`.
 
 use super::error::{Error, Result};
-use super::matrix::{CsrMatrix, norm2, spmm_csr};
+use super::matrix::{CsrMatrix, axpy_par, norm2, spmm_csr_par};
+use super::parallel::{aligned_ranges, effective_threads_for_len, effective_threads_for_nnz, nnz_row_ranges, par_chunks_mut_ranges, par_map_ranges};
 use super::precond_basic::{PrecondOp, SsorPrecond, extract_dense_diag_block, invert_small_row_major};
 use crate::lapack;
 
@@ -91,6 +92,16 @@ enum LevelSmoother {
         diag_pos: Vec<usize>,
         inv_diag: Vec<f64>,
     },
+    /// Parallel l1-Hybrid Symmetric Gauss-Seidel (Baker, Falgout, Kolev & Yang 2011, SIAM J. Sci. Comput.).
+    ///
+    /// Applies block-independent forward/backward Gauss-Seidel on NNZ-balanced row partitions with
+    /// off-partition l1 diagonal compensation so the V-cycle remains strictly symmetric and SPD for PCG.
+    HybridSgs {
+        ranges: Vec<(usize, usize)>,
+        diag_pos: Vec<usize>,
+        shift: Vec<f64>,
+        inv_diag_hat: Vec<f64>,
+    },
     L1Jacobi {
         inv_l1_diag: Vec<f64>,
     },
@@ -138,8 +149,8 @@ pub(crate) struct AmgPrecond {
 }
 
 impl AmgPrecond {
-    /// Builds the SA-AMG hierarchy for `a`.
-    pub(crate) fn setup(a: &CsrMatrix, params: AmgParams) -> Result<Self> {
+    /// Builds the SA-AMG hierarchy for `a` using up to `threads` scoped threads.
+    pub(crate) fn setup(a: &CsrMatrix, params: AmgParams, threads: usize) -> Result<Self> {
         if params.block_size == 0 {
             return Err(Error::InvalidConfig("AMG block_size must be >= 1"));
         }
@@ -172,7 +183,7 @@ impl AmgPrecond {
             }
 
             let cur_bs = if n % block_size == 0 { block_size } else { 1 };
-            let strength = build_strength_graph(cur_a, cur_bs, params.strength_threshold);
+            let strength = build_strength_graph(cur_a, cur_bs, params.strength_threshold, threads);
             let (agg, n_agg) = aggregate_points(&strength, params.max_aggregate_size.max(2));
             let n_coarse = n_agg * cur_bs;
 
@@ -181,13 +192,13 @@ impl AmgPrecond {
                 break;
             }
 
-            let p = build_prolongator(cur_a, &strength, &agg, n_agg, cur_bs, params.smooth_prolongator);
+            let p = build_prolongator(cur_a, &strength, &agg, n_agg, cur_bs, params.smooth_prolongator, threads);
             let p_t = p.transpose();
-            let smoother = build_level_smoother(cur_a, params.smoother)?;
+            let smoother = build_level_smoother(cur_a, params.smoother, threads)?;
 
             // Galerkin coarse operator: A_c = P^T * (A * P).
-            let ap = spmm_csr(cur_a, &p);
-            let a_coarse = spmm_csr(&p_t, &ap);
+            let ap = spmm_csr_par(cur_a, &p, threads);
+            let a_coarse = spmm_csr_par(&p_t, &ap, threads);
 
             total_nnz += p.nnz() + p_t.nnz();
             if level_idx > 0 {
@@ -241,7 +252,7 @@ impl AmgPrecond {
         })
     }
 
-    fn v_cycle(&self, a0: &CsrMatrix, level: usize, b: &[f64], x: &mut [f64], scratch: &mut [f64]) {
+    fn v_cycle(&self, a0: &CsrMatrix, level: usize, b: &[f64], x: &mut [f64], scratch: &mut [f64], threads: usize) {
         if level == self.levels.len() {
             let a_c = self.coarse_a.as_ref().unwrap_or(a0);
             solve_coarse(&self.coarse_solver, a_c, b, x);
@@ -261,29 +272,27 @@ impl AmgPrecond {
 
         // Pre-smoothing starting from x = 0.
         x.fill(0.0);
-        apply_pre_smooth(&lvl.smoother, a, b, x, self.sweeps, true, tmp_buf);
+        apply_pre_smooth(&lvl.smoother, a, b, x, self.sweeps, true, tmp_buf, threads);
 
         // Compute residual r = b - A x and restrict b_c = P^T r.
-        a.residual(b, x, r_buf);
-        lvl.p_t.spmv(r_buf, b_coarse);
+        a.residual_par(b, x, r_buf, threads);
+        lvl.p_t.spmv_par(r_buf, b_coarse, threads);
 
         // Recursive coarse-grid correction.
-        self.v_cycle(a0, level + 1, b_coarse, x_coarse, deeper_scratch);
+        self.v_cycle(a0, level + 1, b_coarse, x_coarse, deeper_scratch, threads);
 
         // Prolongate correction: x += P x_c.
-        lvl.p.spmv(x_coarse, tmp_buf);
-        for (xi, &ci) in x.iter_mut().zip(tmp_buf.iter()) {
-            *xi += ci;
-        }
+        lvl.p.spmv_par(x_coarse, tmp_buf, threads);
+        axpy_par(1.0, tmp_buf, x, threads);
 
         // Post-smoothing (adjoint of pre-smoothing so V-cycle is symmetric).
-        apply_post_smooth(&lvl.smoother, a, b, x, self.sweeps, tmp_buf);
+        apply_post_smooth(&lvl.smoother, a, b, x, self.sweeps, tmp_buf, threads);
     }
 }
 
 impl PrecondOp for AmgPrecond {
-    fn apply(&self, a: &CsrMatrix, r: &[f64], z: &mut [f64], scratch: &mut [f64]) {
-        self.v_cycle(a, 0, r, z, scratch);
+    fn apply(&self, a: &CsrMatrix, r: &[f64], z: &mut [f64], scratch: &mut [f64], threads: usize) {
+        self.v_cycle(a, 0, r, z, scratch, threads);
     }
 
     #[inline]
@@ -311,94 +320,122 @@ struct StrengthGraph {
 }
 
 /// Builds the point-level strength-of-connection graph using scalar magnitudes (`b == 1`)
-/// or block Frobenius norms (`b > 1`).
-fn build_strength_graph(a: &CsrMatrix, b: usize, theta: f64) -> StrengthGraph {
+/// or block Frobenius norms (`b > 1`), parallelized deterministically across point chunks.
+fn build_strength_graph(a: &CsrMatrix, b: usize, theta: f64, threads: usize) -> StrengthGraph {
     let n = a.nrows;
     let n_pts = n / b;
-    let mut row_ptr = Vec::with_capacity(n_pts + 1);
-    let mut neighbors = Vec::new();
-    let mut weights = Vec::new();
-    row_ptr.push(0);
+    let nt = effective_threads_for_nnz(a.nnz(), threads).min(n_pts.max(1));
+    let pt_ranges = aligned_ranges(n_pts, nt, 1);
 
-    if b == 1 {
+    let parts: Vec<(Vec<usize>, Vec<usize>, Vec<f64>)> = if b == 1 {
         let diag = a.extract_diagonal();
         let sqrt_diag: Vec<f64> = diag.iter().map(|&d| d.abs().sqrt()).collect();
-        for i in 0..n {
-            let sdi = sqrt_diag[i];
-            if sdi > 0.0 {
-                let start = a.row_ptr[i];
-                let end = a.row_ptr[i + 1];
-                for k in start..end {
-                    let j = a.col_idx[k] as usize;
-                    if j == i {
-                        continue;
-                    }
-                    let denom = sdi * sqrt_diag[j];
-                    if denom > 0.0 {
-                        let w = a.values[k].abs() / denom;
-                        if w >= theta {
-                            neighbors.push(j);
-                            weights.push(w);
-                        }
-                    }
-                }
-            }
-            row_ptr.push(neighbors.len());
-        }
-    } else {
-        // Compute Frobenius norm of every b x b diagonal block.
-        let mut diag_norm = vec![0.0f64; n_pts];
-        let mut blk = vec![0.0f64; b * b];
-        for pt in 0..n_pts {
-            extract_dense_diag_block(a, pt * b, b, &mut blk);
-            let sq: f64 = blk.iter().map(|&v| v * v).sum();
-            diag_norm[pt] = sq.sqrt();
-        }
-        let sqrt_diag: Vec<f64> = diag_norm.iter().map(|&d| d.sqrt()).collect();
-
-        // Accumulate block Frobenius norms for off-diagonal neighbor points using a marker array.
-        let mut marker = vec![usize::MAX; n_pts];
-        let mut off_sq = vec![0.0f64; n_pts];
-        let mut active: Vec<usize> = Vec::new();
-
-        for pt_i in 0..n_pts {
-            let sdi = sqrt_diag[pt_i];
-            if sdi > 0.0 {
-                active.clear();
-                for d in 0..b {
-                    let row = pt_i * b + d;
-                    let start = a.row_ptr[row];
-                    let end = a.row_ptr[row + 1];
+        par_map_ranges(&pt_ranges, |r0, r1| {
+            let mut row_lens = Vec::with_capacity(r1 - r0);
+            let mut neighbors = Vec::new();
+            let mut weights = Vec::new();
+            for i in r0..r1 {
+                let before = neighbors.len();
+                let sdi = sqrt_diag[i];
+                if sdi > 0.0 {
+                    let start = a.row_ptr[i];
+                    let end = a.row_ptr[i + 1];
                     for k in start..end {
-                        let col = a.col_idx[k] as usize;
-                        let pt_j = col / b;
-                        if pt_j == pt_i {
+                        let j = a.col_idx[k] as usize;
+                        if j == i {
                             continue;
                         }
-                        let v2 = a.values[k] * a.values[k];
-                        if marker[pt_j] != pt_i {
-                            marker[pt_j] = pt_i;
-                            active.push(pt_j);
-                            off_sq[pt_j] = v2;
-                        } else {
-                            off_sq[pt_j] += v2;
+                        let denom = sdi * sqrt_diag[j];
+                        if denom > 0.0 {
+                            let w = a.values[k].abs() / denom;
+                            if w >= theta {
+                                neighbors.push(j);
+                                weights.push(w);
+                            }
                         }
                     }
                 }
-                active.sort_unstable();
-                for &pt_j in &active {
-                    let denom = sdi * sqrt_diag[pt_j];
-                    if denom > 0.0 {
-                        let w = off_sq[pt_j].sqrt() / denom;
-                        if w >= theta {
-                            neighbors.push(pt_j);
-                            weights.push(w);
-                        }
-                    }
-                }
+                row_lens.push(neighbors.len() - before);
             }
-            row_ptr.push(neighbors.len());
+            (row_lens, neighbors, weights)
+        })
+    } else {
+        // Compute Frobenius norm of every b x b diagonal block.
+        let mut sqrt_diag = vec![0.0f64; n_pts];
+        par_chunks_mut_ranges(&mut sqrt_diag, &pt_ranges, |_idx, p0, p1, sd_chunk| {
+            let mut blk = vec![0.0f64; b * b];
+            for pt in p0..p1 {
+                extract_dense_diag_block(a, pt * b, b, &mut blk);
+                let sq: f64 = blk.iter().map(|&v| v * v).sum();
+                sd_chunk[pt - p0] = sq.sqrt().sqrt();
+            }
+        });
+        let sqrt_diag_ref = &sqrt_diag;
+
+        par_map_ranges(&pt_ranges, |p0, p1| {
+            let mut row_lens = Vec::with_capacity(p1 - p0);
+            let mut neighbors = Vec::new();
+            let mut weights = Vec::new();
+            let mut marker = vec![usize::MAX; n_pts];
+            let mut off_sq = vec![0.0f64; n_pts];
+            let mut active: Vec<usize> = Vec::new();
+
+            for pt_i in p0..p1 {
+                let before = neighbors.len();
+                let sdi = sqrt_diag_ref[pt_i];
+                if sdi > 0.0 {
+                    active.clear();
+                    for d in 0..b {
+                        let row = pt_i * b + d;
+                        let start = a.row_ptr[row];
+                        let end = a.row_ptr[row + 1];
+                        for k in start..end {
+                            let col = a.col_idx[k] as usize;
+                            let pt_j = col / b;
+                            if pt_j == pt_i {
+                                continue;
+                            }
+                            let v2 = a.values[k] * a.values[k];
+                            if marker[pt_j] != pt_i {
+                                marker[pt_j] = pt_i;
+                                active.push(pt_j);
+                                off_sq[pt_j] = v2;
+                            } else {
+                                off_sq[pt_j] += v2;
+                            }
+                        }
+                    }
+                    active.sort_unstable();
+                    for &pt_j in &active {
+                        let denom = sdi * sqrt_diag_ref[pt_j];
+                        if denom > 0.0 {
+                            let w = off_sq[pt_j].sqrt() / denom;
+                            if w >= theta {
+                                neighbors.push(pt_j);
+                                weights.push(w);
+                            }
+                        }
+                    }
+                }
+                row_lens.push(neighbors.len() - before);
+            }
+            (row_lens, neighbors, weights)
+        })
+    };
+
+    let total_edges: usize = parts.iter().map(|p| p.1.len()).sum();
+    let mut row_ptr = Vec::with_capacity(n_pts + 1);
+    let mut neighbors = Vec::with_capacity(total_edges);
+    let mut weights = Vec::with_capacity(total_edges);
+    row_ptr.push(0);
+    for (row_lens, nb, wt) in parts {
+        let mut offset = neighbors.len();
+        for len in row_lens {
+            offset += len;
+            row_ptr.push(offset);
         }
+        neighbors.extend_from_slice(&nb);
+        weights.extend_from_slice(&wt);
     }
 
     StrengthGraph {
@@ -523,7 +560,15 @@ fn aggregate_points(graph: &StrengthGraph, max_agg_size: usize) -> (Vec<usize>, 
 /// When `smooth_prolongator` is `true`, computes `P = (I - omega D_b^{-1} A_f) P_0` in a single
 /// `O(nnz(A))` pass where `A_f` is the filtered matrix (weak off-diagonals lumped onto the
 /// diagonal block to preserve constant/translation modes exactly).
-fn build_prolongator(a: &CsrMatrix, strength: &StrengthGraph, agg: &[usize], n_agg: usize, b: usize, smooth_prolongator: bool) -> CsrMatrix {
+fn build_prolongator(
+    a: &CsrMatrix,
+    strength: &StrengthGraph,
+    agg: &[usize],
+    n_agg: usize,
+    b: usize,
+    smooth_prolongator: bool,
+    threads: usize,
+) -> CsrMatrix {
     let n = a.nrows;
     let n_pts = strength.n_pts;
     let n_coarse = n_agg * b;
@@ -581,111 +626,120 @@ fn build_prolongator(a: &CsrMatrix, strength: &StrengthGraph, agg: &[usize], n_a
     }
 
     // Estimate spectral radius rho(D_b^{-1} A) via deterministic power iteration.
-    let rho = estimate_spectral_radius(a, &inv_d_blocks, b);
+    let rho = estimate_spectral_radius(a, &inv_d_blocks, b, threads);
     let omega = if rho > 0.0 && rho.is_finite() { (4.0 / 3.0) / (1.05 * rho) } else { 0.0 };
 
-    // Build P = (I - omega D_b^{-1} A_f) P_0 point-by-point.
+    // Build P = (I - omega D_b^{-1} A_f) P_0 point-by-point (parallelized over point chunks).
+    let nt = effective_threads_for_nnz(a.nnz(), threads).min(n_pts.max(1));
+    let pt_ranges = aligned_ranges(n_pts, nt, 1);
+    let parts: Vec<(Vec<usize>, Vec<u32>, Vec<f64>)> = par_map_ranges(&pt_ranges, |pt0, pt1| {
+        let rows_in_chunk = (pt1 - pt0) * b;
+        let mut row_lens = Vec::with_capacity(rows_in_chunk);
+        let mut col_idx: Vec<u32> = Vec::with_capacity(rows_in_chunk * 4);
+        let mut values: Vec<f64> = Vec::with_capacity(rows_in_chunk * 4);
+
+        let mut agg_marker = vec![usize::MAX; n_agg];
+        let mut active_aggs: Vec<usize> = Vec::new();
+        let mut ap0_blocks: Vec<f64> = Vec::new();
+        let mut agg_slot = vec![0usize; n_agg];
+        let mut strong_marker = vec![usize::MAX; n_pts];
+        let mut order: Vec<(usize, usize)> = Vec::new();
+
+        for pt_i in pt0..pt1 {
+            let aid_i = agg[pt_i];
+            if aid_i == UNAGGREGATED {
+                row_lens.extend(core::iter::repeat_n(0, b));
+                continue;
+            }
+
+            let s_start = strength.row_ptr[pt_i];
+            let s_end = strength.row_ptr[pt_i + 1];
+            for k in s_start..s_end {
+                strong_marker[strength.neighbors[k]] = pt_i;
+            }
+
+            active_aggs.clear();
+            ap0_blocks.clear();
+
+            agg_marker[aid_i] = pt_i;
+            agg_slot[aid_i] = 0;
+            active_aggs.push(aid_i);
+            ap0_blocks.resize(bs2, 0.0);
+
+            for r_loc in 0..b {
+                let row = pt_i * b + r_loc;
+                let start = a.row_ptr[row];
+                let end = a.row_ptr[row + 1];
+                for k in start..end {
+                    let col = a.col_idx[k] as usize;
+                    let pt_j = col / b;
+                    let c_loc = col % b;
+                    let val = a.values[k];
+
+                    let is_strong_or_self = pt_j == pt_i || strong_marker[pt_j] == pt_i || agg[pt_j] == UNAGGREGATED;
+                    let target_aid = if is_strong_or_self { agg[pt_j] } else { aid_i };
+                    if target_aid == UNAGGREGATED {
+                        continue;
+                    }
+                    let slot = if agg_marker[target_aid] != pt_i {
+                        let s = active_aggs.len();
+                        agg_marker[target_aid] = pt_i;
+                        agg_slot[target_aid] = s;
+                        active_aggs.push(target_aid);
+                        ap0_blocks.resize((s + 1) * bs2, 0.0);
+                        s
+                    } else {
+                        agg_slot[target_aid]
+                    };
+
+                    ap0_blocks[slot * bs2 + r_loc * b + c_loc] += val * agg_scale[target_aid];
+                }
+            }
+
+            order.clear();
+            order.extend(active_aggs.iter().copied().enumerate().map(|(slot, aid)| (aid, slot)));
+            order.sort_unstable_by_key(|&(aid, _)| aid);
+
+            let inv_d = &inv_d_blocks[pt_i * bs2..(pt_i + 1) * bs2];
+            for r_loc in 0..b {
+                let before = col_idx.len();
+                for &(aid, slot) in &order {
+                    let blk_ap = &ap0_blocks[slot * bs2..(slot + 1) * bs2];
+                    for c_loc in 0..b {
+                        let mut d_inv_ap = 0.0;
+                        for m in 0..b {
+                            d_inv_ap += inv_d[r_loc * b + m] * blk_ap[m * b + c_loc];
+                        }
+                        let mut p_val = -omega * d_inv_ap;
+                        if aid == aid_i && r_loc == c_loc {
+                            p_val += agg_scale[aid_i];
+                        }
+                        if p_val != 0.0 {
+                            col_idx.push((aid * b + c_loc) as u32);
+                            values.push(p_val);
+                        }
+                    }
+                }
+                row_lens.push(col_idx.len() - before);
+            }
+        }
+
+        (row_lens, col_idx, values)
+    });
+
+    let total_nnz: usize = parts.iter().map(|p| p.1.len()).sum();
     let mut row_ptr = Vec::with_capacity(n + 1);
-    let mut col_idx: Vec<u32> = Vec::with_capacity(n * 4);
-    let mut values: Vec<f64> = Vec::with_capacity(n * 4);
+    let mut col_idx = Vec::with_capacity(total_nnz);
+    let mut values = Vec::with_capacity(total_nnz);
     row_ptr.push(0);
-
-    // Reusable per-point sparse accumulators indexed by coarse aggregate id.
-    let mut agg_marker = vec![usize::MAX; n_agg];
-    let mut active_aggs: Vec<usize> = Vec::new();
-    // For each active aggregate k, store a b x b block of (A_f P_0)[pt, agg_k].
-    let mut ap0_blocks: Vec<f64> = Vec::new();
-    let mut agg_slot = vec![0usize; n_agg];
-    let mut strong_marker = vec![usize::MAX; n_pts];
-
-    for pt_i in 0..n_pts {
-        let aid_i = agg[pt_i];
-        if aid_i == UNAGGREGATED {
-            for _ in 0..b {
-                row_ptr.push(col_idx.len());
-            }
-            continue;
+    for (row_lens, c, v) in parts {
+        let mut offset = col_idx.len();
+        for len in row_lens {
+            offset += len;
+            row_ptr.push(offset);
         }
-
-        // Mark strong neighbors of pt_i.
-        let s_start = strength.row_ptr[pt_i];
-        let s_end = strength.row_ptr[pt_i + 1];
-        for k in s_start..s_end {
-            strong_marker[strength.neighbors[k]] = pt_i;
-        }
-
-        active_aggs.clear();
-        ap0_blocks.clear();
-
-        // Ensure self aggregate aid_i is always active.
-        agg_marker[aid_i] = pt_i;
-        agg_slot[aid_i] = 0;
-        active_aggs.push(aid_i);
-        ap0_blocks.resize(bs2, 0.0);
-
-        for r_loc in 0..b {
-            let row = pt_i * b + r_loc;
-            let start = a.row_ptr[row];
-            let end = a.row_ptr[row + 1];
-            for k in start..end {
-                let col = a.col_idx[k] as usize;
-                let pt_j = col / b;
-                let c_loc = col % b;
-                let val = a.values[k];
-
-                // Filtered matrix A_f: strong connections (and self) map to agg[pt_j];
-                // weak connections lump onto diagonal block (self aggregate aid_i) to preserve
-                // constant/translation modes.
-                let is_strong_or_self = pt_j == pt_i || strong_marker[pt_j] == pt_i || agg[pt_j] == UNAGGREGATED;
-                let target_aid = if is_strong_or_self { agg[pt_j] } else { aid_i };
-                if target_aid == UNAGGREGATED {
-                    continue;
-                }
-                let slot = if agg_marker[target_aid] != pt_i {
-                    let s = active_aggs.len();
-                    agg_marker[target_aid] = pt_i;
-                    agg_slot[target_aid] = s;
-                    active_aggs.push(target_aid);
-                    ap0_blocks.resize((s + 1) * bs2, 0.0);
-                    s
-                } else {
-                    agg_slot[target_aid]
-                };
-
-                // Multiply by P_0's column scale on target_aid.
-                // Note: for lumped weak entries, scale by agg_scale[aid_i] so row sum of
-                // A_f * (unscaled P_0) equals A * 1; dividing by normalized basis stays consistent
-                // when all aggregates use agg_scale.
-                ap0_blocks[slot * bs2 + r_loc * b + c_loc] += val * agg_scale[target_aid];
-            }
-        }
-
-        // Sort active aggregates by aggregate ID so output CSR rows are sorted.
-        let mut order: Vec<(usize, usize)> = active_aggs.iter().copied().enumerate().map(|(slot, aid)| (aid, slot)).collect();
-        order.sort_unstable_by_key(|&(aid, _)| aid);
-
-        let inv_d = &inv_d_blocks[pt_i * bs2..(pt_i + 1) * bs2];
-        for r_loc in 0..b {
-            for &(aid, slot) in &order {
-                let blk_ap = &ap0_blocks[slot * bs2..(slot + 1) * bs2];
-                for c_loc in 0..b {
-                    // (D_b^{-1} A_f P_0)[r_loc, c_loc] = sum_m inv_d[r_loc, m] * blk_ap[m, c_loc].
-                    let mut d_inv_ap = 0.0;
-                    for m in 0..b {
-                        d_inv_ap += inv_d[r_loc * b + m] * blk_ap[m * b + c_loc];
-                    }
-                    let mut p_val = -omega * d_inv_ap;
-                    if aid == aid_i && r_loc == c_loc {
-                        p_val += agg_scale[aid_i];
-                    }
-                    if p_val != 0.0 {
-                        col_idx.push((aid * b + c_loc) as u32);
-                        values.push(p_val);
-                    }
-                }
-            }
-            row_ptr.push(col_idx.len());
-        }
+        col_idx.extend_from_slice(&c);
+        values.extend_from_slice(&v);
     }
 
     CsrMatrix {
@@ -698,7 +752,7 @@ fn build_prolongator(a: &CsrMatrix, strength: &StrengthGraph, agg: &[usize], n_a
 }
 
 /// Estimates the largest eigenvalue magnitude of `D_b^{-1} A` using 8 deterministic power iterations.
-fn estimate_spectral_radius(a: &CsrMatrix, inv_d_blocks: &[f64], b: usize) -> f64 {
+fn estimate_spectral_radius(a: &CsrMatrix, inv_d_blocks: &[f64], b: usize, threads: usize) -> f64 {
     let n = a.nrows;
     if n == 0 {
         return 1.0;
@@ -725,7 +779,7 @@ fn estimate_spectral_radius(a: &CsrMatrix, inv_d_blocks: &[f64], b: usize) -> f6
 
     let mut rho = 1.0;
     for _ in 0..8 {
-        a.spmv(&v, &mut w);
+        a.spmv_par(&v, &mut w, threads);
         // Apply D_b^{-1} in-place on w.
         if b == 1 {
             for i in 0..n {
@@ -771,13 +825,12 @@ fn estimate_spectral_radius(a: &CsrMatrix, inv_d_blocks: &[f64], b: usize) -> f6
     rho
 }
 
-fn build_level_smoother(a: &CsrMatrix, kind: AmgSmoother) -> Result<LevelSmoother> {
+fn build_level_smoother(a: &CsrMatrix, kind: AmgSmoother, threads: usize) -> Result<LevelSmoother> {
     let n = a.nrows;
     match kind {
         AmgSmoother::SymmetricGaussSeidel => {
             let raw_pos = a.find_diagonal_positions();
             let mut diag_pos = Vec::with_capacity(n);
-            let mut inv_diag = Vec::with_capacity(n);
             for pos_opt in raw_pos {
                 let pos = pos_opt.ok_or(Error::SingularPreconditioner("missing diagonal entry in AMG smoother"))?;
                 let d = a.values[pos];
@@ -785,7 +838,51 @@ fn build_level_smoother(a: &CsrMatrix, kind: AmgSmoother) -> Result<LevelSmoothe
                     return Err(Error::SingularPreconditioner("zero diagonal entry in AMG smoother"));
                 }
                 diag_pos.push(pos);
-                inv_diag.push(1.0 / d);
+            }
+            let nt = effective_threads_for_nnz(a.nnz(), threads);
+            if nt > 1 {
+                let ranges = nnz_row_ranges(&a.row_ptr, nt);
+                if ranges.len() > 1 {
+                    let diag_pos_ref = &diag_pos;
+                    let chunk_vals: Vec<(Vec<f64>, Vec<f64>)> = par_map_ranges(&ranges, |r0, r1| {
+                        let r0_u32 = r0 as u32;
+                        let r1_u32 = r1 as u32;
+                        let mut sh = Vec::with_capacity(r1 - r0);
+                        let mut idh = Vec::with_capacity(r1 - r0);
+                        for i in r0..r1 {
+                            let d = a.values[diag_pos_ref[i]];
+                            let start = a.row_ptr[i];
+                            let end = a.row_ptr[i + 1];
+                            let mut off_l1 = 0.0;
+                            for k in start..end {
+                                let c = a.col_idx[k];
+                                if c < r0_u32 || c >= r1_u32 {
+                                    off_l1 += a.values[k].abs();
+                                }
+                            }
+                            let delta = if d > 0.0 { off_l1 } else { -off_l1 };
+                            sh.push(delta);
+                            idh.push(1.0 / (d + delta));
+                        }
+                        (sh, idh)
+                    });
+                    let mut shift = Vec::with_capacity(n);
+                    let mut inv_diag_hat = Vec::with_capacity(n);
+                    for (sh, idh) in chunk_vals {
+                        shift.extend_from_slice(&sh);
+                        inv_diag_hat.extend_from_slice(&idh);
+                    }
+                    return Ok(LevelSmoother::HybridSgs {
+                        ranges,
+                        diag_pos,
+                        shift,
+                        inv_diag_hat,
+                    });
+                }
+            }
+            let mut inv_diag = Vec::with_capacity(n);
+            for &pos in &diag_pos {
+                inv_diag.push(1.0 / a.values[pos]);
             }
             Ok(LevelSmoother::SymmetricGaussSeidel { diag_pos, inv_diag })
         }
@@ -814,7 +911,7 @@ fn build_level_smoother(a: &CsrMatrix, kind: AmgSmoother) -> Result<LevelSmoothe
                 }
                 inv_diag.push(1.0 / d);
             }
-            let rho = estimate_spectral_radius(a, &inv_diag, 1);
+            let rho = estimate_spectral_radius(a, &inv_diag, 1, threads);
             let lambda_max = 1.1 * rho.max(1.0e-12);
             let lambda_min = 0.3 * rho.max(1.0e-12);
             Ok(LevelSmoother::Chebyshev {
@@ -827,7 +924,16 @@ fn build_level_smoother(a: &CsrMatrix, kind: AmgSmoother) -> Result<LevelSmoothe
     }
 }
 
-fn apply_pre_smooth(smoother: &LevelSmoother, a: &CsrMatrix, b: &[f64], x: &mut [f64], sweeps: usize, x_is_zero: bool, tmp: &mut [f64]) {
+fn apply_pre_smooth(
+    smoother: &LevelSmoother,
+    a: &CsrMatrix,
+    b: &[f64],
+    x: &mut [f64],
+    sweeps: usize,
+    x_is_zero: bool,
+    tmp: &mut [f64],
+    threads: usize,
+) {
     let n = a.nrows;
     match smoother {
         LevelSmoother::SymmetricGaussSeidel { diag_pos, inv_diag } => {
@@ -852,16 +958,77 @@ fn apply_pre_smooth(smoother: &LevelSmoother, a: &CsrMatrix, b: &[f64], x: &mut 
                 }
             }
         }
+        LevelSmoother::HybridSgs {
+            ranges,
+            diag_pos,
+            shift,
+            inv_diag_hat,
+        } => {
+            let row_ptr = &a.row_ptr;
+            let col_idx = &a.col_idx;
+            let values = &a.values;
+            for sweep in 0..sweeps {
+                let skip_upper = x_is_zero && sweep == 0;
+                if !skip_upper {
+                    tmp.copy_from_slice(x);
+                }
+                let x_old: &[f64] = tmp;
+                par_chunks_mut_ranges(x, ranges, |_idx, r0, r1, x_chunk| {
+                    for i in r0..r1 {
+                        let start = row_ptr[i];
+                        let end = row_ptr[i + 1];
+                        let diag = diag_pos[i];
+                        let mut sum = 0.0;
+                        for k in start..diag {
+                            let c = col_idx[k] as usize;
+                            if c >= r0 {
+                                sum += values[k] * x_chunk[c - r0];
+                            } else if !skip_upper {
+                                sum += values[k] * x_old[c];
+                            }
+                        }
+                        if !skip_upper {
+                            for k in (diag + 1)..end {
+                                sum += values[k] * x_old[col_idx[k] as usize];
+                            }
+                            x_chunk[i - r0] = (b[i] + shift[i] * x_old[i] - sum) * inv_diag_hat[i];
+                        } else {
+                            x_chunk[i - r0] = (b[i] - sum) * inv_diag_hat[i];
+                        }
+                    }
+                });
+            }
+        }
         LevelSmoother::L1Jacobi { inv_l1_diag } => {
+            let nt = effective_threads_for_len(n, threads);
             for sweep in 0..sweeps {
                 if x_is_zero && sweep == 0 {
-                    for i in 0..n {
-                        x[i] = inv_l1_diag[i] * b[i];
+                    if nt <= 1 {
+                        for i in 0..n {
+                            x[i] = inv_l1_diag[i] * b[i];
+                        }
+                    } else {
+                        let ranges = aligned_ranges(n, nt, 64);
+                        par_chunks_mut_ranges(x, &ranges, |_idx, r0, r1, x_chunk| {
+                            for i in r0..r1 {
+                                x_chunk[i - r0] = inv_l1_diag[i] * b[i];
+                            }
+                        });
                     }
                 } else {
-                    a.residual(b, x, tmp);
-                    for i in 0..n {
-                        x[i] += inv_l1_diag[i] * tmp[i];
+                    a.residual_par(b, x, tmp, threads);
+                    if nt <= 1 {
+                        for i in 0..n {
+                            x[i] += inv_l1_diag[i] * tmp[i];
+                        }
+                    } else {
+                        let r_ref: &[f64] = tmp;
+                        let ranges = aligned_ranges(n, nt, 64);
+                        par_chunks_mut_ranges(x, &ranges, |_idx, r0, r1, x_chunk| {
+                            for i in r0..r1 {
+                                x_chunk[i - r0] += inv_l1_diag[i] * r_ref[i];
+                            }
+                        });
                     }
                 }
             }
@@ -873,13 +1040,13 @@ fn apply_pre_smooth(smoother: &LevelSmoother, a: &CsrMatrix, b: &[f64], x: &mut 
             lambda_max,
         } => {
             for _ in 0..sweeps {
-                apply_chebyshev_sweep(a, b, x, inv_diag, *lambda_min, *lambda_max, *degree, tmp);
+                apply_chebyshev_sweep(a, b, x, inv_diag, *lambda_min, *lambda_max, *degree, tmp, threads);
             }
         }
     }
 }
 
-fn apply_post_smooth(smoother: &LevelSmoother, a: &CsrMatrix, b: &[f64], x: &mut [f64], sweeps: usize, tmp: &mut [f64]) {
+fn apply_post_smooth(smoother: &LevelSmoother, a: &CsrMatrix, b: &[f64], x: &mut [f64], sweeps: usize, tmp: &mut [f64], threads: usize) {
     let n = a.nrows;
     match smoother {
         LevelSmoother::SymmetricGaussSeidel { diag_pos, inv_diag } => {
@@ -901,11 +1068,56 @@ fn apply_post_smooth(smoother: &LevelSmoother, a: &CsrMatrix, b: &[f64], x: &mut
                 }
             }
         }
-        LevelSmoother::L1Jacobi { inv_l1_diag } => {
+        LevelSmoother::HybridSgs {
+            ranges,
+            diag_pos,
+            shift,
+            inv_diag_hat,
+        } => {
+            let row_ptr = &a.row_ptr;
+            let col_idx = &a.col_idx;
+            let values = &a.values;
             for _ in 0..sweeps {
-                a.residual(b, x, tmp);
-                for i in 0..n {
-                    x[i] += inv_l1_diag[i] * tmp[i];
+                tmp.copy_from_slice(x);
+                let x_old: &[f64] = tmp;
+                par_chunks_mut_ranges(x, ranges, |_idx, r0, r1, x_chunk| {
+                    for i in (r0..r1).rev() {
+                        let start = row_ptr[i];
+                        let end = row_ptr[i + 1];
+                        let diag = diag_pos[i];
+                        let mut sum = 0.0;
+                        for k in start..diag {
+                            sum += values[k] * x_old[col_idx[k] as usize];
+                        }
+                        for k in (diag + 1)..end {
+                            let c = col_idx[k] as usize;
+                            if c < r1 {
+                                sum += values[k] * x_chunk[c - r0];
+                            } else {
+                                sum += values[k] * x_old[c];
+                            }
+                        }
+                        x_chunk[i - r0] = (b[i] + shift[i] * x_old[i] - sum) * inv_diag_hat[i];
+                    }
+                });
+            }
+        }
+        LevelSmoother::L1Jacobi { inv_l1_diag } => {
+            let nt = effective_threads_for_len(n, threads);
+            for _ in 0..sweeps {
+                a.residual_par(b, x, tmp, threads);
+                if nt <= 1 {
+                    for i in 0..n {
+                        x[i] += inv_l1_diag[i] * tmp[i];
+                    }
+                } else {
+                    let r_ref: &[f64] = tmp;
+                    let ranges = aligned_ranges(n, nt, 64);
+                    par_chunks_mut_ranges(x, &ranges, |_idx, r0, r1, x_chunk| {
+                        for i in r0..r1 {
+                            x_chunk[i - r0] += inv_l1_diag[i] * r_ref[i];
+                        }
+                    });
                 }
             }
         }
@@ -916,24 +1128,45 @@ fn apply_post_smooth(smoother: &LevelSmoother, a: &CsrMatrix, b: &[f64], x: &mut
             lambda_max,
         } => {
             for _ in 0..sweeps {
-                apply_chebyshev_sweep(a, b, x, inv_diag, *lambda_min, *lambda_max, *degree, tmp);
+                apply_chebyshev_sweep(a, b, x, inv_diag, *lambda_min, *lambda_max, *degree, tmp, threads);
             }
         }
     }
 }
 
 /// Applies a degree-`d` Chebyshev polynomial sweep using the optimal roots on `[lambda_min, lambda_max]`.
-fn apply_chebyshev_sweep(a: &CsrMatrix, b: &[f64], x: &mut [f64], inv_diag: &[f64], lambda_min: f64, lambda_max: f64, degree: usize, r: &mut [f64]) {
+fn apply_chebyshev_sweep(
+    a: &CsrMatrix,
+    b: &[f64],
+    x: &mut [f64],
+    inv_diag: &[f64],
+    lambda_min: f64,
+    lambda_max: f64,
+    degree: usize,
+    r: &mut [f64],
+    threads: usize,
+) {
     let n = a.nrows;
+    let nt = effective_threads_for_len(n, threads);
     let theta = 0.5 * (lambda_max + lambda_min);
     let delta = 0.5 * (lambda_max - lambda_min);
     for k in 0..degree {
         let angle = core::f64::consts::PI * (2.0 * (k as f64) + 1.0) / (2.0 * (degree as f64));
         let root = theta + delta * angle.cos();
         let inv_root = 1.0 / root;
-        a.residual(b, x, r);
-        for i in 0..n {
-            x[i] += inv_root * inv_diag[i] * r[i];
+        a.residual_par(b, x, r, threads);
+        if nt <= 1 {
+            for i in 0..n {
+                x[i] += inv_root * inv_diag[i] * r[i];
+            }
+        } else {
+            let r_ref: &[f64] = r;
+            let ranges = aligned_ranges(n, nt, 64);
+            par_chunks_mut_ranges(x, &ranges, |_idx, r0, r1, x_chunk| {
+                for i in r0..r1 {
+                    x_chunk[i - r0] += inv_root * inv_diag[i] * r_ref[i];
+                }
+            });
         }
     }
 }
@@ -1023,7 +1256,7 @@ fn solve_coarse(solver: &CoarseSolver, a: &CsrMatrix, b: &[f64], x: &mut [f64]) 
             x.fill(0.0);
             for _ in 0..*iters {
                 a.residual(b, x, &mut r);
-                ssor.apply(a, &r, &mut dx, &mut []);
+                ssor.apply(a, &r, &mut dx, &mut [], 1);
                 for (xi, &dxi) in x.iter_mut().zip(dx.iter()) {
                     *xi += dxi;
                 }
