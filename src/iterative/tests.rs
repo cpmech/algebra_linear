@@ -788,3 +788,240 @@ fn equilibration_rescues_large_penalty_scale_disparity() {
     assert!(st.converged);
     assert!(rel_error(&sol_csr, &xt6) < 1.0e-8);
 }
+
+#[test]
+fn error_display_and_validation_branches() {
+    // Exercise Display for every Error variant.
+    let samples = [
+        Error::BadShape("shape"),
+        Error::NotFinite,
+        Error::InvalidConfig("cfg"),
+        Error::SingularPreconditioner("sing"),
+        Error::Breakdown { method: "PCG", iteration: 3 },
+        Error::NonConverged {
+            iterations: 10,
+            rel_residual: 1.0e-2,
+        },
+        Error::NotSetup,
+    ];
+    for err in &samples {
+        assert!(!format!("{err}").is_empty());
+    }
+
+    // CscView / CsrView structural validation errors.
+    let mut s = Solver::new(Config::default());
+    assert!(matches!(s.setup_csc(&[1, 1], &[], &[]), Err(Error::BadShape(_))));
+    assert!(matches!(s.setup_csc(&[0, 2, 1], &[0, 1], &[1.0, 1.0]), Err(Error::BadShape(_))));
+    assert!(matches!(s.setup_csc(&[0, 1], &[0, 1], &[1.0]), Err(Error::BadShape(_))));
+    assert!(matches!(s.setup_csc(&[0, 1], &[5], &[1.0]), Err(Error::BadShape(_))));
+    assert!(matches!(s.setup_csr(&[], &[], &[]), Err(Error::BadShape(_))));
+    assert!(matches!(s.setup_csr(&[1, 1], &[], &[]), Err(Error::BadShape(_))));
+    assert!(matches!(s.setup_csr(&[0, 2, 1], &[0, 1], &[1.0, 1.0]), Err(Error::BadShape(_))));
+    assert!(matches!(s.setup_csr(&[0, 1], &[0], &[1.0, 2.0]), Err(Error::BadShape(_))));
+    assert!(matches!(s.setup_csr(&[0, 1], &[9], &[1.0]), Err(Error::BadShape(_))));
+    assert!(matches!(s.setup_csr(&[0, 1], &[0], &[f64::NAN]), Err(Error::NotFinite)));
+
+    // Config validation errors (restart=0, bad rel_tol/abs_tol, bad BlockJacobi, bad ILUT, bad AMG).
+    let (cp, ri, val) = build_poisson_2d(3, 3, 1.0, 1.0);
+    for bad in [
+        Config {
+            method: Method::Gmres { restart: 0 },
+            ..Config::default()
+        },
+        Config::default().with_rel_tol(-1.0),
+        Config::default().with_abs_tol(-1.0),
+        Config::pcg_block_jacobi(0),
+        Config {
+            preconditioner: Preconditioner::Ilut(IlutParams {
+                drop_tol: -1.0,
+                ..IlutParams::default()
+            }),
+            ..Config::general()
+        },
+        Config {
+            preconditioner: Preconditioner::Ilut(IlutParams {
+                pivot_tol: 2.0,
+                ..IlutParams::default()
+            }),
+            ..Config::general()
+        },
+        Config {
+            preconditioner: Preconditioner::Amg(AmgParams {
+                block_size: 0,
+                ..AmgParams::default()
+            }),
+            ..Config::spd(1)
+        },
+        Config {
+            preconditioner: Preconditioner::Amg(AmgParams {
+                strength_threshold: 2.0,
+                ..AmgParams::default()
+            }),
+            ..Config::spd(1)
+        },
+        Config {
+            preconditioner: Preconditioner::Amg(AmgParams {
+                max_levels: 0,
+                ..AmgParams::default()
+            }),
+            ..Config::spd(1)
+        },
+        Config {
+            preconditioner: Preconditioner::Amg(AmgParams {
+                sweeps: 0,
+                ..AmgParams::default()
+            }),
+            ..Config::spd(1)
+        },
+        Config {
+            preconditioner: Preconditioner::Amg(AmgParams {
+                smoother: AmgSmoother::Chebyshev { degree: 0 },
+                ..AmgParams::default()
+            }),
+            ..Config::spd(1)
+        },
+    ] {
+        let mut solver = Solver::new(bad);
+        assert!(matches!(solver.setup_csc(&cp, &ri, &val), Err(Error::InvalidConfig(_))));
+    }
+}
+
+#[test]
+fn krylov_early_exits_breakdowns_and_nonconvergence() {
+    let (cp, ri, val) = build_poisson_2d(4, 4, 1.0, 1.0);
+    let (x_true, b) = manufactured_rhs_csc(&cp, &ri, &val);
+
+    // Zero RHS and already-converged initial guess across PCG, BiCGSTAB, and GMRES.
+    for method in [Method::Pcg, Method::BiCgStab, Method::Gmres { restart: 10 }] {
+        let mut s = Solver::new(Config {
+            method,
+            preconditioner: Preconditioner::Identity,
+            rel_tol: 1.0e-12,
+            abs_tol: 0.0,
+            max_iterations: 200,
+            equilibrate: false,
+        });
+        s.setup_csc(&cp, &ri, &val).unwrap();
+        let mut x_zero = vec![3.0; 16];
+        let st_zero = s.solve(&[0.0; 16], &mut x_zero).unwrap();
+        assert_eq!(st_zero.iterations, 0);
+        assert!(x_zero.iter().all(|&v| v == 0.0));
+
+        let mut x_exact = x_true.clone();
+        let st_warm = s.solve_warm(&b, &mut x_exact).unwrap();
+        assert_eq!(st_warm.iterations, 0);
+
+        // Empty 0x0 system for each Krylov method.
+        let mut empty = Solver::new(Config {
+            method,
+            preconditioner: Preconditioner::Identity,
+            ..Config::default()
+        });
+        empty.setup_csc(&[0], &[], &[]).unwrap();
+        assert_eq!(empty.solve_in_place(&mut []).unwrap().iterations, 0);
+    }
+
+    // NonConverged for BiCGSTAB and GMRES with tiny iteration cap.
+    for method in [Method::BiCgStab, Method::Gmres { restart: 2 }] {
+        let mut s = Solver::new(Config {
+            method,
+            preconditioner: Preconditioner::Identity,
+            rel_tol: 1.0e-14,
+            abs_tol: 0.0,
+            max_iterations: 1,
+            equilibrate: false,
+        });
+        s.setup_csc(&cp, &ri, &val).unwrap();
+        assert!(matches!(s.solve(&b, &mut [0.0; 16]), Err(Error::NonConverged { .. })));
+    }
+
+    // PCG breakdown on an indefinite matrix (p^T A p <= 0).
+    let mut pcg_indef = Solver::new(Config {
+        method: Method::Pcg,
+        preconditioner: Preconditioner::Identity,
+        ..Config::default()
+    });
+    pcg_indef.setup_csc(&[0, 1, 2], &[0, 1], &[-2.0, -3.0]).unwrap();
+    assert!(matches!(
+        pcg_indef.solve(&[1.0, 1.0], &mut [0.0, 0.0]),
+        Err(Error::Breakdown { method: "PCG", .. })
+    ));
+
+    // One-shot solve_symmetric_csc helper.
+    let mut sol = b.clone();
+    let st = Solver::solve_symmetric_csc(Config::spd(1).with_rel_tol(1.0e-12), &cp, &ri, &val, &mut sol).unwrap();
+    assert!(st.converged);
+    assert!(rel_error(&sol, &x_true) < 1.0e-10);
+}
+
+#[test]
+fn block_jacobi_general_sizes_and_amg_coarse_fallbacks() {
+    // BlockJacobi with block_size = 1 and block_size = 4 on n = 10 (remainder block of size 2).
+    let n = 10;
+    let mut t = BTreeMap::new();
+    for i in 0..n {
+        t.insert((i, i), 5.0);
+        if i > 0 {
+            t.insert((i, i - 1), -1.0);
+        }
+        if i + 1 < n {
+            t.insert((i, i + 1), -1.0);
+        }
+    }
+    let (cp, ri, val) = triplets_to_csc(n, &t);
+    let (x_true, b) = manufactured_rhs_csc(&cp, &ri, &val);
+    for bs in [1, 4] {
+        let mut sol = b.clone();
+        let st = Solver::solve_symmetric_csc(Config::pcg_block_jacobi(bs).with_rel_tol(1.0e-12), &cp, &ri, &val, &mut sol).unwrap();
+        assert!(st.converged);
+        assert!(rel_error(&sol, &x_true) < 1.0e-10);
+    }
+
+    // Singular 2x2 and 3x3 diagonal blocks rejected by BlockJacobi.
+    let mut bj2 = Solver::new(Config::pcg_block_jacobi(2));
+    assert!(matches!(
+        bj2.setup_csc(&[0, 2, 4], &[0, 1, 0, 1], &[1.0, 1.0, 1.0, 1.0]),
+        Err(Error::SingularPreconditioner(_))
+    ));
+    let mut bj3 = Solver::new(Config::pcg_block_jacobi(3));
+    assert!(matches!(
+        bj3.setup_csc(&[0, 1, 2, 3], &[0, 1, 2], &[1.0, 0.0, 1.0]),
+        Err(Error::SingularPreconditioner(_))
+    ));
+
+    // AMG with FallbackSsor coarse solver (max_levels = 2, coarse_max_size = 2 on a 10x10 grid).
+    let (cp10, ri10, val10) = build_poisson_2d(10, 10, 1.0, 1.0);
+    let (xt10, b10) = manufactured_rhs_csc(&cp10, &ri10, &val10);
+    let mut sol_ssor_coarse = b10.clone();
+    let cfg_fallback = Config {
+        method: Method::Pcg,
+        preconditioner: Preconditioner::Amg(AmgParams {
+            max_levels: 2,
+            coarse_size: 2,
+            ..AmgParams::default()
+        }),
+        rel_tol: 1.0e-11,
+        abs_tol: 0.0,
+        max_iterations: 500,
+        equilibrate: false,
+    };
+    let st = Solver::solve_symmetric_csc(cfg_fallback, &cp10, &ri10, &val10, &mut sol_ssor_coarse).unwrap();
+    assert!(st.converged);
+    assert!(rel_error(&sol_ssor_coarse, &xt10) < 1.0e-9);
+
+    // AMG DenseLu coarse path on a small symmetric indefinite matrix paired with GMRES.
+    let mut sol_indef = vec![1.0, 2.0, 3.0, 4.0];
+    let cp_i = [0, 2, 4, 6, 8];
+    let ri_i = [0, 1, 0, 1, 2, 3, 2, 3];
+    let val_i = [3.0, 1.0, 1.0, -4.0, 2.0, 1.0, 1.0, -5.0];
+    let cfg_indef = Config {
+        method: Method::Gmres { restart: 10 },
+        preconditioner: Preconditioner::Amg(AmgParams::default()),
+        rel_tol: 1.0e-12,
+        abs_tol: 0.0,
+        max_iterations: 50,
+        equilibrate: false,
+    };
+    let st_indef = Solver::solve_csc(cfg_indef, &cp_i, &ri_i, &val_i, &mut sol_indef).unwrap();
+    assert!(st_indef.converged);
+}
