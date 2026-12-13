@@ -9,9 +9,10 @@
 //!   and portable fallbacks on all targets including `wasm32`).
 //! * [`lapack`] — native dense LAPACK drivers (`dgesv`, `dgetrf`, `dgetri`, `dpotrf`, `dsyev`,
 //!   `dgesvd`, `dgeev`, `dggev`, and their complex twins).
-//! * [`iterative`] — pure-Rust iterative sparse linear solvers (`PCG`, `BiCGSTAB`, restarted
-//!   `GMRES`) with Jacobi, Block-Jacobi, SSOR, `ILU(0)`, pivoted `ILUTP`, and block-aware
-//!   Smoothed-Aggregation AMG preconditioners.
+//! * [`iterative`] — pure-Rust iterative sparse linear solvers (`PCG`, `FCG(1)`, `BiCGSTAB`,
+//!   restarted `GMRES`, `FGMRES`) with Jacobi, Block-Jacobi, SSOR, `ILU(0)`, pivoted `ILUTP`,
+//!   parallel Restricted Additive Schwarz (`RAS`), and block-aware Smoothed-Aggregation AMG
+//!   (V/W/K-cycle) preconditioners, plus interleaved `2x2` complex system support.
 //!
 //! The C reference-parity harness (`dev_lapack.rs`, `parity.rs`) is feature-gated at the
 //! `src/` root and is never compiled into normal builds.
@@ -29,7 +30,9 @@
 //!
 //! Each dense routine names the LAPACK 3.12.1 source it follows, so it can be checked against
 //! the reference. The iterative solvers are clean-room implementations of standard published
-//! algorithms (Saad 2003; Vaněk, Mandel & Brezina 1996; Briggs et al. 2000; Gustavson 1978).
+//! algorithms (Saad 1993, 2003; Vaněk, Mandel & Brezina 1996; Briggs et al. 2000; Gustavson 1978;
+//! Notay 2000, 2010; Notay & Vassilevski 2008; Baker, Falgout, Kolev & Yang 2011; Cai & Sarkis
+//! 1999; Cuthill & McKee 1969; Duff 1981; Day & Heroux 2001).
 //!
 //! The crate is distributed under `BSD-3-Clause`; see `LICENSE` for copyright notices and
 //! license text.

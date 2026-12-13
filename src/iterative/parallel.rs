@@ -110,6 +110,51 @@ pub(crate) fn nnz_row_ranges(row_ptr: &[usize], max_chunks: usize) -> Vec<(usize
     ranges
 }
 
+/// Partitions `0..nrows` into up to `max_chunks` contiguous non-empty row ranges balanced by
+/// CSR nonzeros (`row_ptr`) while keeping every split aligned to `block_size` boundaries.
+pub(crate) fn nnz_block_row_ranges(row_ptr: &[usize], block_size: usize, max_chunks: usize) -> Vec<(usize, usize)> {
+    let nrows = row_ptr.len().saturating_sub(1);
+    if nrows == 0 {
+        return Vec::new();
+    }
+    let bs = block_size.max(1);
+    if bs == 1 || nrows % bs != 0 {
+        return nnz_row_ranges(row_ptr, max_chunks);
+    }
+    let n_blocks = nrows / bs;
+    let chunks = max_chunks.max(1).min(n_blocks);
+    let total_nnz = row_ptr[nrows];
+    if chunks == 1 || total_nnz == 0 {
+        return vec![(0, nrows)];
+    }
+
+    let mut ranges = Vec::with_capacity(chunks);
+    let mut start = 0usize;
+    for t in 1..chunks {
+        let target_nnz = (total_nnz * t) / chunks;
+        let raw_end = row_ptr.partition_point(|&p| p < target_nnz).min(nrows);
+        // Round to nearest block boundary >= start + bs (if possible).
+        let mut end = ((raw_end + bs / 2) / bs) * bs;
+        if end <= start {
+            end = (start + bs).min(nrows);
+        }
+        if end > nrows {
+            end = nrows;
+        }
+        if end > start {
+            ranges.push((start, end));
+            start = end;
+        }
+        if start >= nrows {
+            break;
+        }
+    }
+    if start < nrows {
+        ranges.push((start, nrows));
+    }
+    ranges
+}
+
 /// Partitions `0..len` into up to `max_chunks` contiguous ranges aligned to `align` (except
 /// possibly the final range if `len` is not a multiple of `align`).
 pub(crate) fn aligned_ranges(len: usize, max_chunks: usize, align: usize) -> Vec<(usize, usize)> {
@@ -180,6 +225,82 @@ where
             }
             f_ref(first.0, first.1, first.2, first.3);
         });
+    }
+}
+
+/// Executes `f(chunk_idx, r0, r1, chunk_a, chunk_b)` across disjoint mutable sub-slices of two
+/// buffers (`slice_a` indexed by `ranges_a` and `slice_b` indexed by `ranges_b`) in parallel via
+/// [`std::thread::scope`], returning per-chunk results in deterministic order.
+pub(crate) fn par_chunks_mut2_map<T, U, R, F>(
+    slice_a: &mut [T],
+    ranges_a: &[(usize, usize)],
+    slice_b: &mut [U],
+    ranges_b: &[(usize, usize)],
+    f: F,
+) -> Vec<R>
+where
+    T: Send,
+    U: Send,
+    R: Send,
+    F: Fn(usize, usize, usize, &mut [T], &mut [U]) -> R + Sync,
+{
+    debug_assert_eq!(ranges_a.len(), ranges_b.len());
+    if ranges_a.is_empty() {
+        return Vec::new();
+    }
+    if ranges_a.len() == 1 {
+        let (a0, a1) = ranges_a[0];
+        let (b0, b1) = ranges_b[0];
+        return vec![f(0, a0, a1, &mut slice_a[a0..a1], &mut slice_b[b0..b1])];
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        ranges_a
+            .iter()
+            .zip(ranges_b.iter())
+            .enumerate()
+            .map(|(idx, (&(a0, a1), &(b0, b1)))| f(idx, a0, a1, &mut slice_a[a0..a1], &mut slice_b[b0..b1]))
+            .collect()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut pieces: Vec<(usize, usize, usize, &mut [T], &mut [U])> = Vec::with_capacity(ranges_a.len());
+        let mut cur_a = 0usize;
+        let mut cur_b = 0usize;
+        let mut rest_a = slice_a;
+        let mut rest_b = slice_b;
+        for (idx, (&(a0, a1), &(b0, b1))) in ranges_a.iter().zip(ranges_b.iter()).enumerate() {
+            debug_assert!(a0 >= cur_a && a1 >= a0);
+            debug_assert!(b0 >= cur_b && b1 >= b0);
+            let (_, after_a) = rest_a.split_at_mut(a0 - cur_a);
+            let (chunk_a, tail_a) = after_a.split_at_mut(a1 - a0);
+            let (_, after_b) = rest_b.split_at_mut(b0 - cur_b);
+            let (chunk_b, tail_b) = after_b.split_at_mut(b1 - b0);
+            pieces.push((idx, a0, a1, chunk_a, chunk_b));
+            cur_a = a1;
+            cur_b = b1;
+            rest_a = tail_a;
+            rest_b = tail_b;
+        }
+
+        let mut iter = pieces.into_iter();
+        let first = iter.next().unwrap();
+        let f_ref = &f;
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(ranges_a.len() - 1);
+            for (idx, a0, a1, chunk_a, chunk_b) in iter {
+                handles.push(s.spawn(move || f_ref(idx, a0, a1, chunk_a, chunk_b)));
+            }
+            let first_res = f_ref(first.0, first.1, first.2, first.3, first.4);
+            let mut out = Vec::with_capacity(ranges_a.len());
+            out.push(first_res);
+            for h in handles {
+                out.push(h.join().expect("scoped worker thread panicked"));
+            }
+            out
+        })
     }
 }
 

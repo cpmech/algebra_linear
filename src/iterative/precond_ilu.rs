@@ -1,13 +1,14 @@
 //! Incomplete LU preconditioners: `ILU(0)` and pivoted dual-threshold `ILUTP`.
 //!
 //! Reference algorithms:
-//! - Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed.,
+//! - Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM:
 //!   Algorithm 10.4 (`ILU(0)`), Algorithm 10.5 (`ILUT`), and Algorithm 10.6 (`ILUTP` with
 //!   column pivoting).
 //!
 //! `ILUTP` optionally orders zero-diagonal rows last before elimination so symmetric indefinite
-//! saddle-point (KKT) matrices `[A B^T; B 0]` form the Schur-complement pivots cleanly on the
-//! constraint block and never divide by zero.
+//! saddle-point (KKT) matrices `[A B^T; B 0]` form Schur-complement pivots cleanly, caps both
+//! regular and zero-diagonal-protected upper fill by `max_fill`, and supports dynamic pivot-floor
+//! rescue (`pivot_shift`) to avoid setup aborts on nearly singular Schur complements.
 
 use core::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
@@ -31,6 +32,11 @@ pub struct IlutParams {
     /// When `true`, symmetrically permutes zero-diagonal rows/columns to the end before
     /// factorization so saddle-point KKT systems `[A B^T; B 0]` form Schur-complement pivots.
     pub reorder_zero_diag: bool,
+    /// Relative pivot rescue floor (`>= 0.0`, default `1e-12`): whenever an eliminated pivot
+    /// satisfies `|u_ii| < pivot_shift * row_norm` (or is zero), replaces it with
+    /// `sign(u_ii) * max(1e-4 * row_norm, 1e-14)` instead of aborting setup. Set to `0.0` to
+    /// strictly reject zero pivots with [`super::Error::SingularPreconditioner`].
+    pub pivot_shift: f64,
 }
 
 impl Default for IlutParams {
@@ -40,8 +46,15 @@ impl Default for IlutParams {
             drop_tol: 1.0e-4,
             pivot_tol: 0.1,
             reorder_zero_diag: true,
+            pivot_shift: 1.0e-12,
         }
     }
+}
+
+/// Returns `-1.0` for negative inputs and `+1.0` for zero or positive inputs.
+#[inline]
+fn sign_non_zero(v: f64) -> f64 {
+    if v < 0.0 { -1.0 } else { 1.0 }
 }
 
 /// Zero-fill incomplete LU preconditioner (`ILU(0)`), IKJ variant.
@@ -57,6 +70,12 @@ pub(crate) struct Ilu0Precond {
 impl Ilu0Precond {
     /// Computes the in-place `ILU(0)` factorization on the exact sparsity pattern of `a`.
     pub(crate) fn setup(a: &CsrMatrix) -> Result<Self> {
+        Self::setup_with_shift(a, 0.0)
+    }
+
+    /// Computes the in-place `ILU(0)` factorization of `a`, rescuing zero or tiny pivots when
+    /// `pivot_shift > 0.0`.
+    pub(crate) fn setup_with_shift(a: &CsrMatrix, pivot_shift: f64) -> Result<Self> {
         let n = a.nrows;
         let raw_diag = a.find_diagonal_positions();
         let mut diag_pos = Vec::with_capacity(n);
@@ -77,9 +96,13 @@ impl Ilu0Precond {
             let r_end = row_ptr[i + 1];
             let r_diag = diag_pos[i];
 
+            let mut row_norm_sq = 0.0;
             for pos in r_start..r_end {
                 col_to_pos[col_idx[pos] as usize] = pos;
+                let v = values[pos];
+                row_norm_sq += v * v;
             }
+            let row_norm = row_norm_sq.sqrt();
 
             // Eliminate entries k < i in ascending order.
             for pos_ik in r_start..r_diag {
@@ -102,8 +125,14 @@ impl Ilu0Precond {
                 }
             }
 
-            let u_ii = values[r_diag];
-            if u_ii == 0.0 || !u_ii.is_finite() {
+            let mut u_ii = values[r_diag];
+            if !u_ii.is_finite() {
+                return Err(Error::SingularPreconditioner("non-finite diagonal pivot in ILU(0)"));
+            }
+            if pivot_shift > 0.0 && (u_ii == 0.0 || u_ii.abs() < pivot_shift * row_norm) {
+                u_ii = sign_non_zero(u_ii) * (1.0e-4 * row_norm).max(1.0e-14);
+                values[r_diag] = u_ii;
+            } else if u_ii == 0.0 {
                 return Err(Error::SingularPreconditioner("zero diagonal pivot in ILU(0)"));
             }
 
@@ -172,14 +201,23 @@ pub(crate) struct IlutPrecond {
 }
 
 impl IlutPrecond {
-    /// Computes the `ILUTP` factorization of `a`.
-    pub(crate) fn setup(a: &CsrMatrix, params: IlutParams) -> Result<Self> {
+    /// Validates [`IlutParams`] without building a factorization.
+    pub(crate) fn validate_params(params: IlutParams) -> Result<()> {
         if !params.drop_tol.is_finite() || params.drop_tol < 0.0 {
             return Err(Error::InvalidConfig("ILUT drop_tol must be finite and >= 0"));
         }
         if !params.pivot_tol.is_finite() || params.pivot_tol < 0.0 || params.pivot_tol > 1.0 {
             return Err(Error::InvalidConfig("ILUT pivot_tol must be in [0, 1]"));
         }
+        if !params.pivot_shift.is_finite() || params.pivot_shift < 0.0 {
+            return Err(Error::InvalidConfig("ILUT pivot_shift must be finite and >= 0"));
+        }
+        Ok(())
+    }
+
+    /// Computes the `ILUTP` factorization of `a`.
+    pub(crate) fn setup(a: &CsrMatrix, params: IlutParams) -> Result<Self> {
+        Self::validate_params(params)?;
 
         let n = a.nrows;
         let diag = a.extract_diagonal();
@@ -261,6 +299,12 @@ impl IlutPrecond {
 
             let row_norm = row_norm_sq.sqrt();
             if row_norm == 0.0 {
+                if params.pivot_shift > 0.0 {
+                    u_diag[i] = 1.0;
+                    l_row_ptr.push(l_col_idx.len());
+                    u_row_ptr.push(u_col_idx.len());
+                    continue;
+                }
                 return Err(Error::SingularPreconditioner("zero row encountered in ILUTP"));
             }
             let drop_thresh = params.drop_tol * row_norm;
@@ -308,27 +352,41 @@ impl IlutPrecond {
                 }
             }
 
-            if max_abs == 0.0 || !max_abs.is_finite() {
-                return Err(Error::SingularPreconditioner("zero pivot row after elimination in ILUTP"));
+            if !max_abs.is_finite() {
+                return Err(Error::SingularPreconditioner("non-finite pivot row after elimination in ILUTP"));
             }
 
-            let diag_abs = if w_flag[i] == mark { w[i].abs() } else { 0.0 };
-            if diag_abs == 0.0 || diag_abs < params.pivot_tol * max_abs {
-                if piv_col != i {
-                    col_perm.swap(i, piv_col);
-                    col_inv_perm[col_perm[i]] = i;
-                    col_inv_perm[col_perm[piv_col]] = piv_col;
-
-                    let old_diag = if w_flag[i] == mark { w[i] } else { 0.0 };
-                    let new_diag = w[piv_col];
-                    w[i] = new_diag;
+            if max_abs == 0.0 {
+                if params.pivot_shift > 0.0 {
+                    w[i] = (1.0e-4 * row_norm).max(1.0e-14);
                     w_flag[i] = mark;
-                    w[piv_col] = old_diag;
+                } else {
+                    return Err(Error::SingularPreconditioner("zero pivot row after elimination in ILUTP"));
+                }
+            } else {
+                let diag_abs = if w_flag[i] == mark { w[i].abs() } else { 0.0 };
+                if diag_abs == 0.0 || diag_abs < params.pivot_tol * max_abs {
+                    if piv_col != i {
+                        col_perm.swap(i, piv_col);
+                        col_inv_perm[col_perm[i]] = i;
+                        col_inv_perm[col_perm[piv_col]] = piv_col;
+
+                        let old_diag = if w_flag[i] == mark { w[i] } else { 0.0 };
+                        let new_diag = w[piv_col];
+                        w[i] = new_diag;
+                        w_flag[i] = mark;
+                        w[piv_col] = old_diag;
+                    }
                 }
             }
 
-            let piv_val = w[i];
-            if piv_val == 0.0 || !piv_val.is_finite() {
+            let mut piv_val = if w_flag[i] == mark { w[i] } else { 0.0 };
+            if !piv_val.is_finite() {
+                return Err(Error::SingularPreconditioner("non-finite diagonal pivot in ILUTP"));
+            }
+            if params.pivot_shift > 0.0 && (piv_val == 0.0 || piv_val.abs() < params.pivot_shift * row_norm) {
+                piv_val = sign_non_zero(piv_val) * (1.0e-4 * row_norm).max(1.0e-14);
+            } else if piv_val == 0.0 {
                 return Err(Error::SingularPreconditioner("zero diagonal pivot in ILUTP"));
             }
             u_diag[i] = piv_val;
@@ -345,26 +403,28 @@ impl IlutPrecond {
             l_row_ptr.push(l_col_idx.len());
 
             // Keep largest `max_fill` entries of U for row i (stored by original column index so
-            // subsequent column pivots remain valid). Entries coupling into zero-diagonal columns
-            // (saddle-point Lagrange constraints) are preserved to prevent singular Schur blocks.
+            // subsequent column pivots remain valid). Zero-diagonal target columns use a gentler
+            // drop threshold (0.1 * drop_thresh) and are capped by `max_fill` to prevent O(n^2)
+            // fill blowup on large MNA circuits and KKT systems.
             for &col in &u_list {
                 if col == i {
                     continue;
                 }
                 let val = w[col];
-                if val.abs() <= drop_thresh {
-                    continue;
-                }
                 let c_orig = col_perm[col];
                 if has_zero_diag && is_zero_diag[c_orig] {
-                    u_protected.push((c_orig, val));
-                } else {
+                    if val.abs() > 0.1 * drop_thresh {
+                        u_protected.push((c_orig, val));
+                    }
+                } else if val.abs() > drop_thresh {
                     u_cand.push((c_orig, val));
                 }
             }
             if params.max_fill > 0 {
+                keep_largest_k(&mut u_protected, params.max_fill);
                 keep_largest_k(&mut u_cand, params.max_fill);
             } else {
+                u_protected.clear();
                 u_cand.clear();
             }
             for &(c_orig, v) in u_protected.iter().chain(u_cand.iter()) {
