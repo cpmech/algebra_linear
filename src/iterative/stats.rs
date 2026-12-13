@@ -13,8 +13,7 @@ pub struct Stats {
     pub solve_ns: u64,
     /// Number of Krylov iterations executed in the most recent solve.
     pub iterations: usize,
-    /// Final true relative residual `||b - A x||_2 / ||b||_2` (or scaled residual when equilibrated;
-    /// `0.0` when `||b||_2 == 0`).
+    /// Final true unscaled relative residual `||b - A x||_2 / ||b||_2` (`0.0` when `||b||_2 == 0`).
     pub rel_residual: f64,
     /// Number of stored nonzeros in the system matrix `A`.
     pub nnz_matrix: usize,

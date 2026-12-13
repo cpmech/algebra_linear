@@ -1,33 +1,61 @@
 //! Pure-Rust iterative sparse linear solvers and preconditioners.
 //!
 //! This module implements clean-room Krylov subspace solvers and preconditioners targeting
-//! 2D elliptic/harmonic systems, 3D vector linear elasticity, and symmetric indefinite
-//! saddle-point (KKT) matrices without external dependencies or unsafe code:
+//! 2D/3D elliptic and vector linear elasticity systems, multi-scale PDEs, symmetric indefinite
+//! saddle-point (KKT) matrices, large MNA circuit systems, and complex systems without external
+//! dependencies or unsafe code:
 //!
 //! - **Krylov drivers ([`Method`]):**
 //!   - [`Method::Pcg`]: Preconditioned Conjugate Gradient for SPD systems.
+//!   - [`Method::Fcg`]: Flexible Conjugate Gradient `FCG(1)` (Notay 2000) for SPD systems with
+//!     variable or nonlinear preconditioners such as K-cycle AMG.
 //!   - [`Method::BiCgStab`]: Right-preconditioned BiCGSTAB for general non-symmetric systems.
 //!   - [`Method::Gmres`]: Right-preconditioned restarted GMRES(`m`) with Modified Gram-Schmidt,
-//!     DGKS reorthogonalization, and Givens rotations for general and indefinite saddle-point
-//!     systems.
+//!     DGKS reorthogonalization, and Givens rotations.
+//!   - [`Method::Fgmres`]: Flexible restarted GMRES(`m`) (Saad 1993 / Saad 2003 Algorithm 9.6)
+//!     storing preconditioned basis vectors directly.
 //! - **Preconditioners ([`Preconditioner`]):**
 //!   - [`Preconditioner::Identity`], [`Preconditioner::Jacobi`], [`Preconditioner::BlockJacobi`]
 //!     (`block_size = 2, 3`, ...), and [`Preconditioner::Ssor`].
 //!   - [`Preconditioner::Ilu0`] and pivoted dual-threshold [`Preconditioner::Ilut`] (`ILUTP`,
-//!     handling zero-diagonal KKT saddle-point blocks).
-//!   - [`Preconditioner::Amg`]: Deterministic, block-aware Smoothed-Aggregation AMG (SA-AMG)
-//!     V-cycle with single-pass Gustavson Galerkin triple products `P^T A P` and dense LAPACK
-//!     coarse solves.
+//!     handling zero-diagonal KKT saddle-point blocks with capped fill and pivot-floor rescue).
+//!   - [`Preconditioner::Amg`]: Deterministic, block-aware Smoothed-Aggregation AMG (SA-AMG) with
+//!     automatic nodal `block_size` detection, Greedy or Pairwise aggregation (Notay 2010),
+//!     V/W/K cycles (Notay & Vassilevski 2008), nodal `BlockHybridSgs` / `l1`-Hybrid SGS
+//!     (Baker et al. 2011), and dense LAPACK coarse solves.
+//!   - [`Preconditioner::Ras`]: Parallel Restricted Additive Schwarz (Cai & Sarkis 1999) with
+//!     cache-resident local `ILUTP` subdomain solves.
+//!   - [`Preconditioner::AutoSpd`] and [`Preconditioner::AutoGeneral`]: Self-configuring pipelines
+//!     combining matrix profiling, Ruiz/block-symmetric equilibration, `MC64`-lite matching
+//!     (Duff 1981), Symmetric `RCM` ordering (Cuthill & McKee 1969), and complex interleaved
+//!     `2x2` equivalence (Day & Heroux 2001).
 //!
 //! # References
 //!
 //! - Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM.
+//! - Saad, Y. (1993). "A Flexible Inner-Outer Preconditioned GMRES Algorithm",
+//!   *SIAM J. Sci. Comput.* 14(2):461–469.
 //! - Vaněk, P., Mandel, J., & Brezina, M. (1996). "Algebraic Multigrid by Smoothed Aggregation
 //!   for Second and Fourth Order Elliptic Problems", *Computing* 56:179–196.
 //! - Briggs, W. L., Henson, V. E., & McCormick, S. F. (2000). *A Multigrid Tutorial*, 2nd ed.,
 //!   SIAM.
 //! - Gustavson, F. G. (1978). "Two Fast Algorithms for Sparse Matrices: Multiplication and
 //!   Permuted Transposition", *ACM Trans. Math. Softw.* 4(3):250–269.
+//! - Notay, Y. (2000). "Flexible Conjugate Gradients", *SIAM J. Sci. Comput.* 22(4):1444–1460.
+//! - Notay, Y. & Vassilevski, P. S. (2008). "Recursive Krylov-Based Multigrid Cycles",
+//!   *Numer. Linear Algebra Appl.* 15:473–487.
+//! - Notay, Y. (2010). "An Aggregation-Based Algebraic Multigrid Method",
+//!   *Electron. Trans. Numer. Anal.* 37:123–146.
+//! - Baker, A. H., Falgout, R. D., Kolev, T. V., & Yang, U. M. (2011). "Multigrid Smoothers
+//!   for Ultrascale Computing", *SIAM J. Sci. Comput.* 33(5):2864–2887.
+//! - Cai, X.-C. & Sarkis, M. (1999). "A Restricted Additive Schwarz Preconditioner for General
+//!   Sparse Linear Systems", *SIAM J. Sci. Comput.* 21(2):792–797.
+//! - Cuthill, E. & McKee, J. (1969). "Reducing the Bandwidth of Sparse Symmetric Matrices",
+//!   *Proc. 24th ACM Natl. Conf.*, pp. 157–172.
+//! - Duff, I. S. (1981). "On Algorithms for Obtaining a Maximum Transversal" / Algorithm 575
+//!   (`MC21`), *ACM Trans. Math. Softw.* 7(3):315–330, 387–390.
+//! - Day, D. & Heroux, M. A. (2001). "Solving Complex-Valued Linear Systems via Equivalent Real
+//!   Formulations", *SIAM J. Sci. Comput.* 23(2):480–498.
 //!
 //! # Example
 //!
@@ -50,10 +78,12 @@
 mod error;
 mod krylov;
 mod matrix;
+mod ordering;
 mod parallel;
 mod precond_amg;
 mod precond_basic;
 mod precond_ilu;
+mod precond_ras;
 mod solver;
 mod stats;
 #[cfg(test)]
@@ -63,8 +93,9 @@ pub use {
     error::{Error, Result},
     krylov::Method,
     matrix::{CscView, CsrView},
-    precond_amg::{AmgParams, AmgSmoother},
+    precond_amg::{AmgCoarsening, AmgCycle, AmgParams, AmgSmoother},
     precond_ilu::IlutParams,
+    precond_ras::RasParams,
     solver::{Config, Preconditioner, Solver},
     stats::Stats,
 };

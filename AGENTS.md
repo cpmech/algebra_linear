@@ -288,8 +288,9 @@ These are the rules the code depends on. Each one has been violated at least onc
 
 `BSD-3-Clause`. The dense kernels derive from LAPACK 3.12.1 (BSD 3-Clause), and
 `iterative` is a clean-room implementation of standard published algorithms
-(Saad 2003; Vaněk, Mandel & Brezina 1996; Briggs et al. 2000; Gustavson 1978;
-Baker, Falgout, Kolev & Yang 2011).
+(Saad 1993, 2003; Vaněk, Mandel & Brezina 1996; Briggs et al. 2000; Gustavson 1978;
+Notay 2000, 2010; Notay & Vassilevski 2008; Baker, Falgout, Kolev & Yang 2011;
+Cai & Sarkis 1999; Cuthill & McKee 1969; Duff 1981; Day & Heroux 2001).
 `LICENSE` reproduces every upstream copyright notice and license text verbatim,
 and they must stay verbatim. A kernel taken from another project (OpenBLAS, say)
 brings its own notice into the same file — and, for anything descending from
