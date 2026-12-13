@@ -16,7 +16,8 @@
 //!   - [`Preconditioner::Ilu0`] and pivoted dual-threshold [`Preconditioner::Ilut`] (`ILUTP`,
 //!     handling zero-diagonal KKT saddle-point blocks).
 //!   - [`Preconditioner::Amg`]: Deterministic, block-aware Smoothed-Aggregation AMG (SA-AMG)
-//!     V-cycle with Gustavson Galerkin triple products `P^T A P` and dense LAPACK coarse solves.
+//!     V-cycle with single-pass Gustavson Galerkin triple products `P^T A P` and dense LAPACK
+//!     coarse solves.
 //!
 //! # References
 //!
@@ -31,17 +32,15 @@
 //! # Example
 //!
 //! ```
-//! use algebra_linear::sparse::iterative::{IterativeConfig, IterativeSolver};
+//! use algebra_linear::iterative::{Config, Solver};
 //!
 //! // SPD 2x2 matrix A = [4 1; 1 3] in CSC form.
 //! let col_ptr = [0, 2, 4];
 //! let row_idx = [0, 1, 0, 1];
 //! let values = [4.0, 1.0, 1.0, 3.0];
 //!
-//! let mut solver = IterativeSolver::new(IterativeConfig::spd_auto(1));
-//! solver.setup_symmetric_csc(&col_ptr, &row_idx, &values).unwrap();
 //! let mut x = [1.0, 2.0];
-//! let stats = solver.solve_in_place(&mut x).unwrap();
+//! let stats = Solver::solve_symmetric_csc(Config::spd(1), &col_ptr, &row_idx, &values, &mut x).unwrap();
 //! assert!(stats.converged);
 //! assert!((x[0] - 1.0 / 11.0).abs() < 1e-10);
 //! assert!((x[1] - 7.0 / 11.0).abs() < 1e-10);
@@ -60,11 +59,11 @@ mod stats;
 mod tests;
 
 pub use {
-    error::{IterativeError, Result},
+    error::{Error, Result},
     krylov::Method,
     matrix::{CscView, CsrView},
     precond_amg::{AmgParams, AmgSmoother},
     precond_ilu::IlutParams,
-    solver::{IterativeConfig, IterativeSolver, Preconditioner},
-    stats::IterativeStats,
+    solver::{Config, Preconditioner, Solver},
+    stats::Stats,
 };

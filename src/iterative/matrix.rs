@@ -5,7 +5,7 @@
 //!   Transposition", ACM Trans. Math. Softw. 4(3):250–269.
 //! - Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed., Chapter 3.
 
-use super::error::{IterativeError, Result};
+use super::error::{Error, Result};
 
 /// Borrowed view of a square compressed sparse column (CSC) matrix.
 #[derive(Clone, Copy, Debug)]
@@ -25,34 +25,31 @@ impl<'a> CscView<'a> {
     ///
     /// # Errors
     ///
-    /// Returns [`IterativeError::BadShape`] if pointer/index lengths or ranges are invalid,
-    /// or [`IterativeError::NotFinite`] if any entry is NaN or infinite.
+    /// Returns [`Error::BadShape`] if pointer/index lengths or ranges are invalid,
+    /// or [`Error::NotFinite`] if any entry is NaN or infinite.
     pub fn new(col_ptr: &'a [usize], row_idx: &'a [usize], values: &'a [f64]) -> Result<Self> {
-        let n = col_ptr
-            .len()
-            .checked_sub(1)
-            .ok_or(IterativeError::BadShape("col_ptr must have length >= 1"))?;
+        let n = col_ptr.len().checked_sub(1).ok_or(Error::BadShape("col_ptr must have length >= 1"))?;
         if n > u32::MAX as usize {
-            return Err(IterativeError::BadShape("matrix dimension exceeds u32::MAX"));
+            return Err(Error::BadShape("matrix dimension exceeds u32::MAX"));
         }
         let nnz = col_ptr[n];
         if col_ptr[0] != 0 || row_idx.len() != nnz || values.len() != nnz {
-            return Err(IterativeError::BadShape("col_ptr, row_idx, and values lengths disagree"));
+            return Err(Error::BadShape("col_ptr, row_idx, and values lengths disagree"));
         }
         for col in 0..n {
             let start = col_ptr[col];
             let end = col_ptr[col + 1];
             if start > end || end > nnz {
-                return Err(IterativeError::BadShape("col_ptr is not monotonic"));
+                return Err(Error::BadShape("col_ptr is not monotonic"));
             }
             for &r in &row_idx[start..end] {
                 if r >= n {
-                    return Err(IterativeError::BadShape("row index out of bounds"));
+                    return Err(Error::BadShape("row index out of bounds"));
                 }
             }
         }
         if values.iter().any(|v| !v.is_finite()) {
-            return Err(IterativeError::NotFinite);
+            return Err(Error::NotFinite);
         }
         Ok(Self { n, col_ptr, row_idx, values })
     }
@@ -94,34 +91,31 @@ impl<'a> CsrView<'a> {
     ///
     /// # Errors
     ///
-    /// Returns [`IterativeError::BadShape`] if pointer/index lengths or ranges are invalid,
-    /// or [`IterativeError::NotFinite`] if any entry is NaN or infinite.
+    /// Returns [`Error::BadShape`] if pointer/index lengths or ranges are invalid,
+    /// or [`Error::NotFinite`] if any entry is NaN or infinite.
     pub fn new(row_ptr: &'a [usize], col_idx: &'a [usize], values: &'a [f64]) -> Result<Self> {
-        let n = row_ptr
-            .len()
-            .checked_sub(1)
-            .ok_or(IterativeError::BadShape("row_ptr must have length >= 1"))?;
+        let n = row_ptr.len().checked_sub(1).ok_or(Error::BadShape("row_ptr must have length >= 1"))?;
         if n > u32::MAX as usize {
-            return Err(IterativeError::BadShape("matrix dimension exceeds u32::MAX"));
+            return Err(Error::BadShape("matrix dimension exceeds u32::MAX"));
         }
         let nnz = row_ptr[n];
         if row_ptr[0] != 0 || col_idx.len() != nnz || values.len() != nnz {
-            return Err(IterativeError::BadShape("row_ptr, col_idx, and values lengths disagree"));
+            return Err(Error::BadShape("row_ptr, col_idx, and values lengths disagree"));
         }
         for row in 0..n {
             let start = row_ptr[row];
             let end = row_ptr[row + 1];
             if start > end || end > nnz {
-                return Err(IterativeError::BadShape("row_ptr is not monotonic"));
+                return Err(Error::BadShape("row_ptr is not monotonic"));
             }
             for &c in &col_idx[start..end] {
                 if c >= n {
-                    return Err(IterativeError::BadShape("column index out of bounds"));
+                    return Err(Error::BadShape("column index out of bounds"));
                 }
             }
         }
         if values.iter().any(|v| !v.is_finite()) {
-            return Err(IterativeError::NotFinite);
+            return Err(Error::NotFinite);
         }
         Ok(Self { n, row_ptr, col_idx, values })
     }
@@ -504,14 +498,97 @@ impl CsrMatrix {
         }
         dense
     }
+
+    /// Applies symmetric diagonal equilibration `A <- D A D` in place (preserving SPD structure)
+    /// and returns `d` where `d[i] = 1 / sqrt(|a_{ii}|)` (or `1 / sqrt(row_max)` if `a_{ii} == 0`).
+    pub(crate) fn equilibrate_symmetric(&mut self) -> Vec<f64> {
+        let n = self.nrows;
+        let mut scale = vec![1.0f64; n];
+        let diag = self.extract_diagonal();
+        for i in 0..n {
+            let d = diag[i].abs();
+            let base = if d > 0.0 && d.is_finite() {
+                d
+            } else {
+                let start = self.row_ptr[i];
+                let end = self.row_ptr[i + 1];
+                let mut rmax = 0.0f64;
+                for &v in &self.values[start..end] {
+                    rmax = rmax.max(v.abs());
+                }
+                rmax
+            };
+            if base > 0.0 && base.is_finite() {
+                scale[i] = 1.0 / base.sqrt();
+            }
+        }
+        for r in 0..n {
+            let sr = scale[r];
+            let start = self.row_ptr[r];
+            let end = self.row_ptr[r + 1];
+            for k in start..end {
+                let c = self.col_idx[k] as usize;
+                self.values[k] *= sr * scale[c];
+            }
+        }
+        scale
+    }
+
+    /// Applies multi-pass Ruiz infinity-norm equilibration `A <- D_r A D_c` in place and returns
+    /// `(row_scale, col_scale)`.
+    pub(crate) fn equilibrate_ruiz(&mut self, passes: usize) -> (Vec<f64>, Vec<f64>) {
+        let n = self.nrows;
+        let mut dr = vec![1.0f64; n];
+        let mut dc = vec![1.0f64; n];
+        let mut row_max = vec![0.0f64; n];
+        let mut col_max = vec![0.0f64; n];
+
+        for _ in 0..passes {
+            row_max.fill(0.0);
+            col_max.fill(0.0);
+            for r in 0..n {
+                let start = self.row_ptr[r];
+                let end = self.row_ptr[r + 1];
+                let mut rmax = 0.0f64;
+                for k in start..end {
+                    let av = self.values[k].abs();
+                    if av > rmax {
+                        rmax = av;
+                    }
+                    let c = self.col_idx[k] as usize;
+                    if av > col_max[c] {
+                        col_max[c] = av;
+                    }
+                }
+                row_max[r] = rmax;
+            }
+            for i in 0..n {
+                row_max[i] = if row_max[i] > 0.0 { 1.0 / row_max[i].sqrt() } else { 1.0 };
+                col_max[i] = if col_max[i] > 0.0 { 1.0 / col_max[i].sqrt() } else { 1.0 };
+                dr[i] *= row_max[i];
+                dc[i] *= col_max[i];
+            }
+            for r in 0..n {
+                let sr = row_max[r];
+                let start = self.row_ptr[r];
+                let end = self.row_ptr[r + 1];
+                for k in start..end {
+                    let c = self.col_idx[k] as usize;
+                    self.values[k] *= sr * col_max[c];
+                }
+            }
+        }
+        (dr, dc)
+    }
 }
 
-/// Gustavson sparse matrix-matrix multiplication `C = A * B` in CSR format.
+/// Single-pass Gustavson sparse matrix-matrix multiplication `C = A * B` in CSR format.
 ///
 /// Reference: Gustavson (1978), ACM TOMS 4(3):250–269.
 ///
-/// Uses a two-pass symbolic + numeric algorithm with a reusable marker array (no hash maps),
-/// producing sorted CSR rows and dropping exact zeros.
+/// Accumulates each output row directly into a reusable dense workspace with integer marker
+/// stamps (no hash maps and no redundant symbolic counting pass), producing sorted CSR rows
+/// and dropping exact zeros.
 pub(crate) fn spmm_csr(a: &CsrMatrix, b: &CsrMatrix) -> CsrMatrix {
     debug_assert_eq!(a.ncols, b.nrows);
     let m = a.nrows;
@@ -520,38 +597,15 @@ pub(crate) fn spmm_csr(a: &CsrMatrix, b: &CsrMatrix) -> CsrMatrix {
         return CsrMatrix::empty(m, n);
     }
 
-    // Pass 1 (symbolic): count exact nonzeros per row of C.
+    let est_nnz = a.nnz().saturating_add(b.nnz()).max(m);
+    let mut row_ptr = Vec::with_capacity(m + 1);
+    let mut col_idx = Vec::with_capacity(est_nnz);
+    let mut values = Vec::with_capacity(est_nnz);
+    row_ptr.push(0);
+
     let mut marker = vec![usize::MAX; n];
-    let mut row_ptr = vec![0usize; m + 1];
-    for i in 0..m {
-        let mut count = 0usize;
-        let a_start = a.row_ptr[i];
-        let a_end = a.row_ptr[i + 1];
-        for ka in a_start..a_end {
-            let k = a.col_idx[ka] as usize;
-            let b_start = b.row_ptr[k];
-            let b_end = b.row_ptr[k + 1];
-            for kb in b_start..b_end {
-                let j = b.col_idx[kb] as usize;
-                if marker[j] != i {
-                    marker[j] = i;
-                    count += 1;
-                }
-            }
-        }
-        row_ptr[i + 1] = row_ptr[i] + count;
-    }
-
-    let max_nnz = row_ptr[m];
-    let mut col_idx = Vec::with_capacity(max_nnz);
-    let mut values = Vec::with_capacity(max_nnz);
-    let mut new_row_ptr = Vec::with_capacity(m + 1);
-    new_row_ptr.push(0);
-
-    // Pass 2 (numeric): accumulate row i using sparse accumulator + sort active columns.
-    marker.fill(usize::MAX);
     let mut acc = vec![0.0f64; n];
-    let mut active_cols: Vec<u32> = Vec::new();
+    let mut active_cols: Vec<u32> = Vec::with_capacity(128);
 
     for i in 0..m {
         active_cols.clear();
@@ -586,13 +640,13 @@ pub(crate) fn spmm_csr(a: &CsrMatrix, b: &CsrMatrix) -> CsrMatrix {
                 values.push(v);
             }
         }
-        new_row_ptr.push(col_idx.len());
+        row_ptr.push(col_idx.len());
     }
 
     CsrMatrix {
         nrows: m,
         ncols: n,
-        row_ptr: new_row_ptr,
+        row_ptr,
         col_idx,
         values,
     }

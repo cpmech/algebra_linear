@@ -4,24 +4,23 @@ Notes for automated agents and contributors working in this repository.
 
 ## What this crate is
 
-A pure-Rust implementation of BLAS, LAPACK, and sparse direct solvers. It must
+A pure-Rust implementation of BLAS, LAPACK, and iterative sparse linear solvers. It must
 build for any target, including
 `wasm32-unknown-unknown`, and the default build compiles no C and links no
 library. External libraries appear only in the development-only reference
 harness described below.
 
-The file layout follows one rule: a port of an upstream library is a folder named
-after it (`lapack/`, `sparse/faer/`) — or a single file
-when all its kernels share one preamble (`blas.rs`) — and holds the translated
-kernels plus the Rust handles, error and statistics types and the tests that
-expose them; the level roots (`lib.rs`, `sparse/mod.rs`) hold only module
-declarations, re-exports and documentation; the C reference harness
-(`dev_lapack.rs`, `parity.rs`) is feature-gated at the `src/` root.
+The file layout follows one rule: each top-level subsystem is a folder (`lapack/`,
+`iterative/`) — or a single file when all its kernels share one preamble (`blas.rs`) —
+and holds the kernels plus the Rust handles, error and statistics types and the tests
+that expose them; the crate root (`lib.rs`) holds only module declarations, re-exports
+and documentation; the C reference harness (`dev_lapack.rs`, `parity.rs`) is
+feature-gated at the `src/` root.
 
 ## Hard constraints
 
 - **Dense matrices are column-major**, indexing `data[i + j * nrow]`. Sparse
-  LU callers provide CSC; the crate does not convert between CSC and CSR.
+  iterative callers may provide CSC (`setup_csc` / `setup_symmetric_csc`) or CSR (`setup_csr`).
 - **Never use `LAPACKE_*`** — it is the row-major API and silently transposes every
   matrix. `lapack.h` binds directly to the Fortran routines and is correctly
   column-major. This applies to the reference harness too.
@@ -225,9 +224,7 @@ otherwise the next person spends a day rediscovering why a file sits below the b
 | `src/lapack/auxiliary.rs` | the shared helpers' rescue arms: `dladiv`'s rescale-branch lines are constant-folded out when the fixture's literals reach the inliner (its twelve cases match the reference bit for bit, but the compiler removes the branches it can decide), `lascl_g`'s guards for a zero `cfrom` and for overflow, and the degenerate blocks of `dlae2`/`dlaev2` that the symmetric sweeps never produce |
 | `src/lapack/mod.rs` | the shape guards no test constructs (a zero dimension, a zero right-hand side), and `not_implemented`, which is retained so a reverted routine fails with a message naming the feature instead of a link error — no routine returns it |
 | `src/blas.rs` | one skipped-column arm (`zgemv` with a zero scalar) and the argument lines of two assertion messages |
-| `src/sparse/faer/colamd.rs` | the garbage-collection and super-column repair arms are reached only by fill patterns larger than the fixtures; `Error::IndexOverflow` is unreachable at test sizes |
-| `src/sparse/faer/supernodal_lu.rs` | the L/U diagonal-structure guards are drop-invariant checks: a correct supernode partition cannot reach them |
-| `src/sparse/faer/{solver,csc,lu}.rs` | accessor bodies that no test calls; they are not refusal arms |
+| `src/iterative/` | numerical-breakdown guards (e.g., non-finite dot products or zero-row pivoting fallbacks) and coarse-grid regularization arms unreachable on well-posed fixtures |
 
 
 So the remainder is rescue and refusal code, by design: a correct routine cannot
@@ -290,8 +287,9 @@ These are the rules the code depends on. Each one has been violated at least onc
 ## License
 
 `BSD-3-Clause`. The dense kernels derive from LAPACK 3.12.1 (BSD 3-Clause), and
-`sparse::faer` follows the MIT-licensed faer project. `LICENSE` reproduces
-every upstream copyright notice and license text verbatim, and they must stay
-verbatim. A kernel taken from another project (OpenBLAS, say) brings its own
-notice into the same file — and, for anything descending from GotoBLAS, the
-University of Texas at Austin line as well.
+`iterative` is a clean-room implementation of standard published algorithms
+(Saad 2003; Vaněk, Mandel & Brezina 1996; Briggs et al. 2000; Gustavson 1978).
+`LICENSE` reproduces every upstream copyright notice and license text verbatim,
+and they must stay verbatim. A kernel taken from another project (OpenBLAS, say)
+brings its own notice into the same file — and, for anything descending from
+GotoBLAS, the University of Texas at Austin line as well.

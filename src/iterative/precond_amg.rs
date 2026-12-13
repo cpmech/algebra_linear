@@ -17,7 +17,7 @@
 //! - Exact dense coarse-grid factorization via [`crate::lapack::dpotrf`] (with fallback to
 //!   [`crate::lapack::dgetrf`]) at `n_coarse <= coarse_size`.
 
-use super::error::{IterativeError, Result};
+use super::error::{Error, Result};
 use super::matrix::{CsrMatrix, norm2, spmm_csr};
 use super::precond_basic::{PrecondOp, SsorPrecond, extract_dense_diag_block, invert_small_row_major};
 use crate::lapack;
@@ -141,20 +141,20 @@ impl AmgPrecond {
     /// Builds the SA-AMG hierarchy for `a`.
     pub(crate) fn setup(a: &CsrMatrix, params: AmgParams) -> Result<Self> {
         if params.block_size == 0 {
-            return Err(IterativeError::InvalidConfig("AMG block_size must be >= 1"));
+            return Err(Error::InvalidConfig("AMG block_size must be >= 1"));
         }
         if !params.strength_threshold.is_finite() || params.strength_threshold < 0.0 || params.strength_threshold >= 1.0 {
-            return Err(IterativeError::InvalidConfig("AMG strength_threshold must be in [0, 1)"));
+            return Err(Error::InvalidConfig("AMG strength_threshold must be in [0, 1)"));
         }
         if params.max_levels == 0 {
-            return Err(IterativeError::InvalidConfig("AMG max_levels must be >= 1"));
+            return Err(Error::InvalidConfig("AMG max_levels must be >= 1"));
         }
         if params.sweeps == 0 {
-            return Err(IterativeError::InvalidConfig("AMG sweeps must be >= 1"));
+            return Err(Error::InvalidConfig("AMG sweeps must be >= 1"));
         }
         if let AmgSmoother::Chebyshev { degree } = params.smoother {
             if degree == 0 || degree > 8 {
-                return Err(IterativeError::InvalidConfig("AMG Chebyshev degree must be in 1..=8"));
+                return Err(Error::InvalidConfig("AMG Chebyshev degree must be in 1..=8"));
             }
         }
 
@@ -697,7 +697,7 @@ fn build_prolongator(a: &CsrMatrix, strength: &StrengthGraph, agg: &[usize], n_a
     }
 }
 
-/// Estimates the largest eigenvalue magnitude of `D_b^{-1} A` using 12 deterministic power iterations.
+/// Estimates the largest eigenvalue magnitude of `D_b^{-1} A` using 8 deterministic power iterations.
 fn estimate_spectral_radius(a: &CsrMatrix, inv_d_blocks: &[f64], b: usize) -> f64 {
     let n = a.nrows;
     if n == 0 {
@@ -724,7 +724,7 @@ fn estimate_spectral_radius(a: &CsrMatrix, inv_d_blocks: &[f64], b: usize) -> f6
     }
 
     let mut rho = 1.0;
-    for _ in 0..12 {
+    for _ in 0..8 {
         a.spmv(&v, &mut w);
         // Apply D_b^{-1} in-place on w.
         if b == 1 {
@@ -779,10 +779,10 @@ fn build_level_smoother(a: &CsrMatrix, kind: AmgSmoother) -> Result<LevelSmoothe
             let mut diag_pos = Vec::with_capacity(n);
             let mut inv_diag = Vec::with_capacity(n);
             for pos_opt in raw_pos {
-                let pos = pos_opt.ok_or(IterativeError::SingularPreconditioner("missing diagonal entry in AMG smoother"))?;
+                let pos = pos_opt.ok_or(Error::SingularPreconditioner("missing diagonal entry in AMG smoother"))?;
                 let d = a.values[pos];
                 if d == 0.0 || !d.is_finite() {
-                    return Err(IterativeError::SingularPreconditioner("zero diagonal entry in AMG smoother"));
+                    return Err(Error::SingularPreconditioner("zero diagonal entry in AMG smoother"));
                 }
                 diag_pos.push(pos);
                 inv_diag.push(1.0 / d);
@@ -799,7 +799,7 @@ fn build_level_smoother(a: &CsrMatrix, kind: AmgSmoother) -> Result<LevelSmoothe
                     row_l1 += a.values[k].abs();
                 }
                 if row_l1 == 0.0 || !row_l1.is_finite() {
-                    return Err(IterativeError::SingularPreconditioner("zero row in AMG l1-Jacobi smoother"));
+                    return Err(Error::SingularPreconditioner("zero row in AMG l1-Jacobi smoother"));
                 }
                 inv_l1_diag.push(1.0 / row_l1);
             }
@@ -810,7 +810,7 @@ fn build_level_smoother(a: &CsrMatrix, kind: AmgSmoother) -> Result<LevelSmoothe
             let mut inv_diag = Vec::with_capacity(n);
             for d in diag {
                 if d == 0.0 || !d.is_finite() {
-                    return Err(IterativeError::SingularPreconditioner("zero diagonal entry in AMG Chebyshev smoother"));
+                    return Err(Error::SingularPreconditioner("zero diagonal entry in AMG Chebyshev smoother"));
                 }
                 inv_diag.push(1.0 / d);
             }
@@ -966,7 +966,7 @@ fn build_coarse_solver(a: &CsrMatrix, dense_limit: usize) -> Result<CoarseSolver
         if let Ok((ipiv, _det)) = lapack::dgetrf(&mut reg, n) {
             return Ok(CoarseSolver::DenseLu { n, lu: reg, ipiv });
         }
-        return Err(IterativeError::SingularPreconditioner("singular AMG coarse-grid matrix"));
+        return Err(Error::SingularPreconditioner("singular AMG coarse-grid matrix"));
     }
 
     let ssor = SsorPrecond::setup(a, 1.0)?;

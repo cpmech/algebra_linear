@@ -1,13 +1,13 @@
-//! Unit tests for `algebra_linear::sparse::iterative`.
+//! Unit tests for `algebra_linear::iterative`.
 
 use std::collections::BTreeMap;
 
-use super::error::IterativeError;
+use super::error::Error;
 use super::krylov::Method;
 use super::matrix::{CscView, CsrMatrix, CsrView, norm2, spmm_csr};
 use super::precond_amg::{AmgParams, AmgSmoother};
 use super::precond_ilu::IlutParams;
-use super::solver::{IterativeConfig, IterativeSolver, Preconditioner};
+use super::solver::{Config, Preconditioner, Solver};
 
 /// Converts `(row, col) -> val` triplets into sorted CSC `(col_ptr, row_idx, values)`.
 fn triplets_to_csc(n: usize, triplets: &BTreeMap<(usize, usize), f64>) -> (Vec<usize>, Vec<usize>, Vec<f64>) {
@@ -408,14 +408,15 @@ fn poisson_2d_all_krylov_and_preconditioners() {
             if method == Method::Pcg && matches!(precond, Preconditioner::Ilu0 | Preconditioner::Ilut(_)) {
                 continue;
             }
-            let cfg = IterativeConfig {
+            let cfg = Config {
                 method,
                 preconditioner: precond,
                 rel_tol: 1.0e-10,
                 abs_tol: 1.0e-14,
                 max_iterations: 2_000,
+                equilibrate: false,
             };
-            let mut solver = IterativeSolver::new(cfg);
+            let mut solver = Solver::new(cfg);
             solver.setup_symmetric_csc(&col_ptr, &row_idx, &values).unwrap();
             let mut x = vec![0.0; b.len()];
             let stats = solver.solve(&b, &mut x).unwrap_or_else(|e| {
@@ -440,7 +441,7 @@ fn poisson_3d_amg_mesh_independent_scaling() {
         let (col_ptr, row_idx, values) = build_poisson_3d(m, m, m, 1.0, 1.0, 1.0);
         let (x_true, b) = manufactured_rhs_csc(&col_ptr, &row_idx, &values);
 
-        let mut solver = IterativeSolver::new(IterativeConfig::pcg_amg(1));
+        let mut solver = Solver::new(Config::pcg_amg(1));
         solver.setup_symmetric_csc(&col_ptr, &row_idx, &values).unwrap();
         let mut x = vec![0.0; b.len()];
         let stats = solver.solve(&b, &mut x).unwrap();
@@ -463,7 +464,7 @@ fn elasticity_3d_block_amg_and_block_jacobi() {
     let (col_ptr, row_idx, values) = build_elasticity_3d(5, 5, 5, 10.0, 0.4);
     let (x_true, b) = manufactured_rhs_csc(&col_ptr, &row_idx, &values);
 
-    let mut amg_solver = IterativeSolver::new(IterativeConfig::pcg_amg(3));
+    let mut amg_solver = Solver::new(Config::pcg_amg(3));
     amg_solver.setup_symmetric_csc(&col_ptr, &row_idx, &values).unwrap();
     let mut x_amg = vec![0.0; b.len()];
     let st_amg = amg_solver.solve(&b, &mut x_amg).unwrap();
@@ -471,7 +472,7 @@ fn elasticity_3d_block_amg_and_block_jacobi() {
     assert!(st_amg.rel_residual <= 1.0e-10);
     assert!(rel_error(&x_amg, &x_true) < 1.0e-7);
 
-    let mut bj_solver = IterativeSolver::new(IterativeConfig::pcg_block_jacobi(3));
+    let mut bj_solver = Solver::new(Config::pcg_block_jacobi(3));
     bj_solver.setup_symmetric_csc(&col_ptr, &row_idx, &values).unwrap();
     let mut x_bj = vec![0.0; b.len()];
     let st_bj = bj_solver.solve(&b, &mut x_bj).unwrap();
@@ -493,7 +494,7 @@ fn anisotropic_diffusion_converges() {
     let (col_ptr, row_idx, values) = build_poisson_2d(20, 20, 1_000.0, 1.0);
     let (x_true, b) = manufactured_rhs_csc(&col_ptr, &row_idx, &values);
 
-    let mut solver = IterativeSolver::new(IterativeConfig::pcg_amg(1));
+    let mut solver = Solver::new(Config::pcg_amg(1));
     solver.setup_symmetric_csc(&col_ptr, &row_idx, &values).unwrap();
     let mut x = vec![0.0; b.len()];
     let stats = solver.solve(&b, &mut x).unwrap();
@@ -507,8 +508,8 @@ fn nonsymmetric_advection_diffusion_gmres_and_bicgstab() {
     let (col_ptr, row_idx, values) = build_advection_diffusion_2d(20, 20, 15.0, -8.0);
     let (x_true, b) = manufactured_rhs_csc(&col_ptr, &row_idx, &values);
 
-    for cfg in [IterativeConfig::gmres_ilut(), IterativeConfig::bicgstab_ilu0()] {
-        let mut solver = IterativeSolver::new(cfg);
+    for cfg in [Config::gmres_ilut(), Config::bicgstab_ilu0()] {
+        let mut solver = Solver::new(cfg);
         solver.setup_csc(&col_ptr, &row_idx, &values).unwrap();
         let mut x = vec![0.0; b.len()];
         let stats = solver.solve(&b, &mut x).unwrap();
@@ -527,17 +528,18 @@ fn kkt_zero_diagonal_saddle_point_gmres_and_bicgstab_ilutp() {
 
         // Verify both GMRES+ILUTP and BiCGSTAB+ILUTP solve zero-diagonal saddle-point systems.
         let configs = [
-            IterativeConfig::gmres_ilut(),
-            IterativeConfig {
+            Config::gmres_ilut(),
+            Config {
                 method: Method::BiCgStab,
                 preconditioner: Preconditioner::Ilut(IlutParams::default()),
                 rel_tol: 1.0e-10,
                 abs_tol: 1.0e-14,
                 max_iterations: 2_000,
+                equilibrate: false,
             },
         ];
         for cfg in configs {
-            let mut solver = IterativeSolver::new(cfg);
+            let mut solver = Solver::new(cfg);
             solver.setup_csc(&col_ptr, &row_idx, &values).unwrap();
             let mut x = vec![0.0; b.len()];
             let stats = solver.solve(&b, &mut x).unwrap_or_else(|e| {
@@ -550,16 +552,17 @@ fn kkt_zero_diagonal_saddle_point_gmres_and_bicgstab_ilutp() {
         }
 
         // Verify PCG correctly detects breakdown on indefinite KKT (non-SPD).
-        let mut pcg = IterativeSolver::new(IterativeConfig {
+        let mut pcg = Solver::new(Config {
             method: Method::Pcg,
             preconditioner: Preconditioner::Identity,
             rel_tol: 1.0e-10,
             abs_tol: 1.0e-14,
             max_iterations: 500,
+            equilibrate: false,
         });
         pcg.setup_symmetric_csc(&col_ptr, &row_idx, &values).unwrap();
         let mut x = vec![0.0; b.len()];
-        assert!(matches!(pcg.solve(&b, &mut x), Err(IterativeError::Breakdown { .. })));
+        assert!(matches!(pcg.solve(&b, &mut x), Err(Error::Breakdown { .. })));
     }
 }
 
@@ -568,7 +571,7 @@ fn warm_start_and_multi_rhs_reuse() {
     let (col_ptr, row_idx, values) = build_poisson_2d(20, 20, 1.0, 1.0);
     let (x_true, b) = manufactured_rhs_csc(&col_ptr, &row_idx, &values);
 
-    let mut solver = IterativeSolver::new(IterativeConfig::pcg_ssor(1.1));
+    let mut solver = Solver::new(Config::pcg_ssor(1.1));
     solver.setup_symmetric_csc(&col_ptr, &row_idx, &values).unwrap();
 
     let mut x_cold = vec![0.0; b.len()];
@@ -600,12 +603,12 @@ fn bitwise_determinism_across_repeated_runs() {
     let (col_ptr, row_idx, values) = build_elasticity_3d(4, 4, 4, 10.0, 0.4);
     let (_, b) = manufactured_rhs_csc(&col_ptr, &row_idx, &values);
 
-    let mut s1 = IterativeSolver::new(IterativeConfig::pcg_amg(3));
+    let mut s1 = Solver::new(Config::pcg_amg(3));
     s1.setup_symmetric_csc(&col_ptr, &row_idx, &values).unwrap();
     let mut x1 = vec![0.0; b.len()];
     let st1 = s1.solve(&b, &mut x1).unwrap();
 
-    let mut s2 = IterativeSolver::new(IterativeConfig::pcg_amg(3));
+    let mut s2 = Solver::new(Config::pcg_amg(3));
     s2.setup_symmetric_csc(&col_ptr, &row_idx, &values).unwrap();
     let mut x2 = vec![0.0; b.len()];
     let st2 = s2.solve(&b, &mut x2).unwrap();
@@ -620,12 +623,12 @@ fn bitwise_determinism_across_repeated_runs() {
     // Same bitwise determinism check for GMRES + ILUTP on KKT saddle-point.
     let (k_ptr, k_idx, k_val) = build_kkt_saddle_point(10, 10, false);
     let (_, kb) = manufactured_rhs_csc(&k_ptr, &k_idx, &k_val);
-    let mut g1 = IterativeSolver::new(IterativeConfig::gmres_ilut());
+    let mut g1 = Solver::new(Config::gmres_ilut());
     g1.setup_csc(&k_ptr, &k_idx, &k_val).unwrap();
     let mut gx1 = vec![0.0; kb.len()];
     g1.solve(&kb, &mut gx1).unwrap();
 
-    let mut g2 = IterativeSolver::new(IterativeConfig::gmres_ilut());
+    let mut g2 = Solver::new(Config::gmres_ilut());
     g2.setup_csc(&k_ptr, &k_idx, &k_val).unwrap();
     let mut gx2 = vec![0.0; kb.len()];
     g2.solve(&kb, &mut gx2).unwrap();
@@ -642,7 +645,7 @@ fn csr_setup_and_unsorted_duplicate_merging() {
     let values = [2.0, 1.0, 2.0, 3.0, 1.0];
 
     assert!(CsrView::new(&row_ptr, &col_idx, &values).is_ok());
-    let mut solver = IterativeSolver::new(IterativeConfig::spd_auto(1));
+    let mut solver = Solver::new(Config::spd(1));
     solver.setup_csr(&row_ptr, &col_idx, &values).unwrap();
     let mut x = [1.0, 2.0];
     let stats = solver.solve_in_place(&mut x).unwrap();
@@ -654,11 +657,11 @@ fn csr_setup_and_unsorted_duplicate_merging() {
 #[test]
 fn error_paths_and_edge_cases() {
     // NotSetup error.
-    let mut solver = IterativeSolver::new(IterativeConfig::default());
-    assert_eq!(solver.solve_in_place(&mut [1.0]), Err(IterativeError::NotSetup));
+    let mut solver = Solver::new(Config::default());
+    assert_eq!(solver.solve_in_place(&mut [1.0]), Err(Error::NotSetup));
 
     // Empty 0x0 matrix.
-    let mut empty = IterativeSolver::new(IterativeConfig::default());
+    let mut empty = Solver::new(Config::default());
     empty.setup_csc(&[0], &[], &[]).unwrap();
     let st = empty.solve_in_place(&mut []).unwrap();
     assert_eq!(st.iterations, 0);
@@ -666,7 +669,7 @@ fn error_paths_and_edge_cases() {
 
     // Zero right-hand side returns zero immediately.
     let (col_ptr, row_idx, values) = build_poisson_2d(4, 4, 1.0, 1.0);
-    let mut s = IterativeSolver::new(IterativeConfig::pcg_amg(1));
+    let mut s = Solver::new(Config::pcg_amg(1));
     s.setup_symmetric_csc(&col_ptr, &row_idx, &values).unwrap();
     let mut x = vec![5.0; 16];
     let st = s.solve(&[0.0; 16], &mut x).unwrap();
@@ -675,35 +678,113 @@ fn error_paths_and_edge_cases() {
     assert!(x.iter().all(|&v| v == 0.0));
 
     // BadShape / NotFinite / InvalidConfig / NonConverged / SingularPreconditioner.
-    assert!(matches!(s.setup_csc(&[], &[], &[]), Err(IterativeError::BadShape(_))));
-    assert!(matches!(s.setup_csc(&[0, 1], &[0], &[f64::NAN]), Err(IterativeError::NotFinite)));
-    assert!(matches!(s.solve_in_place(&mut [1.0, 2.0]), Err(IterativeError::BadShape(_))));
-    assert!(matches!(s.solve(&[f64::INFINITY; 16], &mut [0.0; 16]), Err(IterativeError::NotFinite)));
+    assert!(matches!(s.setup_csc(&[], &[], &[]), Err(Error::BadShape(_))));
+    assert!(matches!(s.setup_csc(&[0, 1], &[0], &[f64::NAN]), Err(Error::NotFinite)));
+    assert!(matches!(s.solve_in_place(&mut [1.0, 2.0]), Err(Error::BadShape(_))));
+    assert!(matches!(s.solve(&[f64::INFINITY; 16], &mut [0.0; 16]), Err(Error::NotFinite)));
 
-    let mut bad_cfg = IterativeSolver::new(IterativeConfig::pcg_ssor(2.5));
+    let mut bad_cfg = Solver::new(Config::pcg_ssor(2.5));
     assert!(matches!(
         bad_cfg.setup_symmetric_csc(&col_ptr, &row_idx, &values),
-        Err(IterativeError::InvalidConfig(_))
+        Err(Error::InvalidConfig(_))
     ));
 
-    let mut sing = IterativeSolver::new(IterativeConfig {
+    let mut sing = Solver::new(Config {
         method: Method::Pcg,
         preconditioner: Preconditioner::Jacobi,
-        ..IterativeConfig::default()
+        ..Config::default()
     });
     assert!(matches!(
         sing.setup_csc(&[0, 1, 2], &[1, 0], &[1.0, 1.0]),
-        Err(IterativeError::SingularPreconditioner(_))
+        Err(Error::SingularPreconditioner(_))
     ));
 
-    let mut tiny_cap = IterativeSolver::new(IterativeConfig {
+    let mut tiny_cap = Solver::new(Config {
         method: Method::Pcg,
         preconditioner: Preconditioner::Identity,
         rel_tol: 1.0e-12,
         abs_tol: 0.0,
         max_iterations: 1,
+        equilibrate: false,
     });
     tiny_cap.setup_symmetric_csc(&col_ptr, &row_idx, &values).unwrap();
     let (_, b) = manufactured_rhs_csc(&col_ptr, &row_idx, &values);
-    assert!(matches!(tiny_cap.solve(&b, &mut [0.0; 16]), Err(IterativeError::NonConverged { .. })));
+    assert!(matches!(tiny_cap.solve(&b, &mut [0.0; 16]), Err(Error::NonConverged { .. })));
+}
+
+#[test]
+fn equilibration_rescues_large_penalty_scale_disparity() {
+    // 2D Poisson with a 1e10 Dirichlet penalty on boundary rows:
+    // without equilibration, ||b|| is dominated by 1e10 and interior accuracy degrades severely;
+    // with equilibration, both symmetric (PCG+AMG) and Ruiz (GMRES+ILUTP) cut error by orders of magnitude.
+    let nx = 12;
+    let ny = 12;
+    let n = nx * ny;
+    let mut t = BTreeMap::new();
+    for iy in 0..ny {
+        for ix in 0..nx {
+            let i = ix + iy * nx;
+            let penalty = if ix == 0 || ix + 1 == nx || iy == 0 || iy + 1 == ny {
+                1.0e10
+            } else {
+                0.0
+            };
+            t.insert((i, i), 4.0 + penalty);
+            if ix > 0 {
+                t.insert((i, i - 1), -1.0);
+            }
+            if ix + 1 < nx {
+                t.insert((i, i + 1), -1.0);
+            }
+            if iy > 0 {
+                t.insert((i, i - nx), -1.0);
+            }
+            if iy + 1 < ny {
+                t.insert((i, i + nx), -1.0);
+            }
+        }
+    }
+    let (col_ptr, row_idx, values) = triplets_to_csc(n, &t);
+    let (x_true, b) = manufactured_rhs_csc(&col_ptr, &row_idx, &values);
+
+    let mut sol_raw = b.clone();
+    Solver::solve_csc(Config::spd(1).with_rel_tol(1.0e-11), &col_ptr, &row_idx, &values, &mut sol_raw).unwrap();
+    let err_raw = rel_error(&sol_raw, &x_true);
+
+    for cfg in [
+        Config::spd(1).with_equilibration(true).with_rel_tol(1.0e-12),
+        Config::general().with_equilibration(true).with_rel_tol(1.0e-12),
+    ] {
+        let mut sol = b.clone();
+        let st = Solver::solve_csc(cfg, &col_ptr, &row_idx, &values, &mut sol).unwrap();
+        assert!(st.converged);
+        let err = rel_error(&sol, &x_true);
+        assert!(
+            err < 1.0e-6 && err < err_raw * 1.0e-3,
+            "equilibrated solve rel_err={err:.3e}, raw={err_raw:.3e} for {cfg:?}"
+        );
+    }
+
+    // Also test one-shot solve_csr helper on a 1e6 penalty system to tight accuracy.
+    let mut t6 = BTreeMap::new();
+    for (&(r, c), &v) in &t {
+        t6.insert((r, c), if v > 1.0e5 { 1.0e6 + 4.0 } else { v });
+    }
+    let (p6, i6, v6) = triplets_to_csc(n, &t6);
+    let (xt6, b6) = manufactured_rhs_csc(&p6, &i6, &v6);
+    let mut sol_csr = b6;
+    let st = Solver::solve_csr(
+        Config::spd(1)
+            .with_equilibration(true)
+            .with_rel_tol(1.0e-12)
+            .with_abs_tol(1.0e-14)
+            .with_max_iterations(1_000),
+        &p6,
+        &i6,
+        &v6,
+        &mut sol_csr,
+    )
+    .unwrap();
+    assert!(st.converged);
+    assert!(rel_error(&sol_csr, &xt6) < 1.0e-8);
 }

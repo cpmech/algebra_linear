@@ -10,7 +10,7 @@
 //! Every Krylov driver verifies the true unpreconditioned residual `||b - A x||_2 / ||b||_2`
 //! before reporting convergence and reuses internal scratch buffers across repeated solves.
 
-use super::error::{IterativeError, Result};
+use super::error::{Error, Result};
 use super::matrix::{CsrMatrix, axpy, dot, norm2};
 use super::precond_basic::PrecondOp;
 
@@ -149,7 +149,7 @@ pub(crate) fn solve_pcg(
     ws.p.copy_from_slice(&ws.z);
     let mut rz = dot(&ws.r, &ws.z);
     if !rz.is_finite() || rz <= 0.0 {
-        return Err(IterativeError::Breakdown { method: "PCG", iteration: 0 });
+        return Err(Error::Breakdown { method: "PCG", iteration: 0 });
     }
 
     let mut refreshes = 0usize;
@@ -158,7 +158,7 @@ pub(crate) fn solve_pcg(
         a.spmv(&ws.p, &mut ws.q);
         let pq = dot(&ws.p, &ws.q);
         if !pq.is_finite() || pq <= 0.0 {
-            return Err(IterativeError::Breakdown {
+            return Err(Error::Breakdown {
                 method: "PCG",
                 iteration: iter,
             });
@@ -170,7 +170,7 @@ pub(crate) fn solve_pcg(
 
         r_norm = norm2(&ws.r);
         if !r_norm.is_finite() {
-            return Err(IterativeError::Breakdown {
+            return Err(Error::Breakdown {
                 method: "PCG",
                 iteration: iter,
             });
@@ -189,7 +189,7 @@ pub(crate) fn solve_pcg(
             // Recursive residual drifted; refresh search direction from true residual.
             refreshes += 1;
             if refreshes > 4 {
-                return Err(IterativeError::NonConverged {
+                return Err(Error::NonConverged {
                     iterations: iter + 1,
                     rel_residual: true_norm / b_norm,
                 });
@@ -198,7 +198,7 @@ pub(crate) fn solve_pcg(
             ws.p.copy_from_slice(&ws.z);
             rz = dot(&ws.r, &ws.z);
             if !rz.is_finite() || rz <= 0.0 {
-                return Err(IterativeError::Breakdown {
+                return Err(Error::Breakdown {
                     method: "PCG",
                     iteration: iter + 1,
                 });
@@ -209,7 +209,7 @@ pub(crate) fn solve_pcg(
         precond.apply(a, &ws.r, &mut ws.z, &mut ws.precond_scratch);
         let rz_new = dot(&ws.r, &ws.z);
         if !rz_new.is_finite() || rz_new <= 0.0 {
-            return Err(IterativeError::Breakdown {
+            return Err(Error::Breakdown {
                 method: "PCG",
                 iteration: iter + 1,
             });
@@ -224,7 +224,7 @@ pub(crate) fn solve_pcg(
 
     a.residual(b, x, &mut ws.r);
     let final_rel = norm2(&ws.r) / b_norm;
-    Err(IterativeError::NonConverged {
+    Err(Error::NonConverged {
         iterations: max_iters,
         rel_residual: final_rel,
     })
@@ -278,7 +278,7 @@ pub(crate) fn solve_bicgstab(
             // Restart shadow residual r_hat = r before declaring breakdown.
             shadow_restarts += 1;
             if shadow_restarts > 5 {
-                return Err(IterativeError::Breakdown {
+                return Err(Error::Breakdown {
                     method: "BiCGSTAB",
                     iteration: iter,
                 });
@@ -295,7 +295,7 @@ pub(crate) fn solve_bicgstab(
             ws.p.copy_from_slice(&ws.r);
             rho = dot(&ws.r_hat, &ws.r);
             if !rho.is_finite() || rho.abs() <= 1.0e-300 {
-                return Err(IterativeError::Breakdown {
+                return Err(Error::Breakdown {
                     method: "BiCGSTAB",
                     iteration: iter,
                 });
@@ -308,7 +308,7 @@ pub(crate) fn solve_bicgstab(
 
         let r_hat_v = dot(&ws.r_hat, &ws.q);
         if !r_hat_v.is_finite() || r_hat_v.abs() <= 1.0e-300 {
-            return Err(IterativeError::Breakdown {
+            return Err(Error::Breakdown {
                 method: "BiCGSTAB",
                 iteration: iter,
             });
@@ -342,7 +342,7 @@ pub(crate) fn solve_bicgstab(
 
         let tt = dot(&ws.t, &ws.t);
         if !tt.is_finite() || tt <= 1.0e-300 {
-            return Err(IterativeError::Breakdown {
+            return Err(Error::Breakdown {
                 method: "BiCGSTAB",
                 iteration: iter,
             });
@@ -362,7 +362,7 @@ pub(crate) fn solve_bicgstab(
             }
             shadow_restarts += 1;
             if shadow_restarts > 5 {
-                return Err(IterativeError::Breakdown {
+                return Err(Error::Breakdown {
                     method: "BiCGSTAB",
                     iteration: iter,
                 });
@@ -383,7 +383,7 @@ pub(crate) fn solve_bicgstab(
 
         let r_norm = norm2(&ws.r);
         if !r_norm.is_finite() {
-            return Err(IterativeError::Breakdown {
+            return Err(Error::Breakdown {
                 method: "BiCGSTAB",
                 iteration: iter,
             });
@@ -420,7 +420,7 @@ pub(crate) fn solve_bicgstab(
 
     a.residual(b, x, &mut ws.r);
     let final_rel = norm2(&ws.r) / b_norm;
-    Err(IterativeError::NonConverged {
+    Err(Error::NonConverged {
         iterations: max_iters,
         rel_residual: final_rel,
     })
@@ -447,7 +447,7 @@ pub(crate) fn solve_gmres(
         });
     }
     if restart == 0 {
-        return Err(IterativeError::InvalidConfig("GMRES restart must be >= 1"));
+        return Err(Error::InvalidConfig("GMRES restart must be >= 1"));
     }
 
     let b_norm = norm2(b);
@@ -468,7 +468,7 @@ pub(crate) fn solve_gmres(
         a.residual(b, x, &mut ws.r);
         let beta = norm2(&ws.r);
         if !beta.is_finite() {
-            return Err(IterativeError::Breakdown {
+            return Err(Error::Breakdown {
                 method: "GMRES",
                 iteration: total_iters,
             });
@@ -480,7 +480,7 @@ pub(crate) fn solve_gmres(
             });
         }
         if total_iters >= max_iters {
-            return Err(IterativeError::NonConverged {
+            return Err(Error::NonConverged {
                 iterations: total_iters,
                 rel_residual: beta / b_norm,
             });
@@ -580,7 +580,7 @@ pub(crate) fn solve_gmres(
             }
             let diag = ws.gmres_h[i + i * h_rows];
             if diag == 0.0 || !diag.is_finite() {
-                return Err(IterativeError::Breakdown {
+                return Err(Error::Breakdown {
                     method: "GMRES",
                     iteration: total_iters,
                 });
@@ -609,7 +609,7 @@ pub(crate) fn solve_gmres(
                     rel_residual: true_norm / b_norm,
                 });
             }
-            return Err(IterativeError::Breakdown {
+            return Err(Error::Breakdown {
                 method: "GMRES",
                 iteration: total_iters,
             });

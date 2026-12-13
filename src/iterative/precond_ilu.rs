@@ -12,7 +12,7 @@
 use core::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 
-use super::error::{IterativeError, Result};
+use super::error::{Error, Result};
 use super::matrix::CsrMatrix;
 use super::precond_basic::PrecondOp;
 
@@ -61,7 +61,7 @@ impl Ilu0Precond {
         let raw_diag = a.find_diagonal_positions();
         let mut diag_pos = Vec::with_capacity(n);
         for pos_opt in raw_diag {
-            let pos = pos_opt.ok_or(IterativeError::SingularPreconditioner("missing diagonal entry in ILU(0)"))?;
+            let pos = pos_opt.ok_or(Error::SingularPreconditioner("missing diagonal entry in ILU(0)"))?;
             diag_pos.push(pos);
         }
 
@@ -86,7 +86,7 @@ impl Ilu0Precond {
                 let k = col_idx[pos_ik] as usize;
                 let u_kk = values[diag_pos[k]];
                 if u_kk == 0.0 || !u_kk.is_finite() {
-                    return Err(IterativeError::SingularPreconditioner("zero pivot encountered in ILU(0)"));
+                    return Err(Error::SingularPreconditioner("zero pivot encountered in ILU(0)"));
                 }
                 let l_ik = values[pos_ik] / u_kk;
                 values[pos_ik] = l_ik;
@@ -104,7 +104,7 @@ impl Ilu0Precond {
 
             let u_ii = values[r_diag];
             if u_ii == 0.0 || !u_ii.is_finite() {
-                return Err(IterativeError::SingularPreconditioner("zero diagonal pivot in ILU(0)"));
+                return Err(Error::SingularPreconditioner("zero diagonal pivot in ILU(0)"));
             }
 
             for pos in r_start..r_end {
@@ -175,10 +175,10 @@ impl IlutPrecond {
     /// Computes the `ILUTP` factorization of `a`.
     pub(crate) fn setup(a: &CsrMatrix, params: IlutParams) -> Result<Self> {
         if !params.drop_tol.is_finite() || params.drop_tol < 0.0 {
-            return Err(IterativeError::InvalidConfig("ILUT drop_tol must be finite and >= 0"));
+            return Err(Error::InvalidConfig("ILUT drop_tol must be finite and >= 0"));
         }
         if !params.pivot_tol.is_finite() || params.pivot_tol < 0.0 || params.pivot_tol > 1.0 {
-            return Err(IterativeError::InvalidConfig("ILUT pivot_tol must be in [0, 1]"));
+            return Err(Error::InvalidConfig("ILUT pivot_tol must be in [0, 1]"));
         }
 
         let n = a.nrows;
@@ -261,7 +261,7 @@ impl IlutPrecond {
 
             let row_norm = row_norm_sq.sqrt();
             if row_norm == 0.0 {
-                return Err(IterativeError::SingularPreconditioner("zero row encountered in ILUTP"));
+                return Err(Error::SingularPreconditioner("zero row encountered in ILUTP"));
             }
             let drop_thresh = params.drop_tol * row_norm;
 
@@ -273,7 +273,7 @@ impl IlutPrecond {
                 }
                 let l_ij = wj / u_diag[j];
                 if !l_ij.is_finite() {
-                    return Err(IterativeError::SingularPreconditioner("non-finite multiplier in ILUTP"));
+                    return Err(Error::SingularPreconditioner("non-finite multiplier in ILUTP"));
                 }
                 l_cand.push((j, l_ij));
 
@@ -309,7 +309,7 @@ impl IlutPrecond {
             }
 
             if max_abs == 0.0 || !max_abs.is_finite() {
-                return Err(IterativeError::SingularPreconditioner("zero pivot row after elimination in ILUTP"));
+                return Err(Error::SingularPreconditioner("zero pivot row after elimination in ILUTP"));
             }
 
             let diag_abs = if w_flag[i] == mark { w[i].abs() } else { 0.0 };
@@ -329,7 +329,7 @@ impl IlutPrecond {
 
             let piv_val = w[i];
             if piv_val == 0.0 || !piv_val.is_finite() {
-                return Err(IterativeError::SingularPreconditioner("zero diagonal pivot in ILUTP"));
+                return Err(Error::SingularPreconditioner("zero diagonal pivot in ILUTP"));
             }
             u_diag[i] = piv_val;
 

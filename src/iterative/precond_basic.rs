@@ -2,7 +2,7 @@
 //!
 //! Reference: Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed., Chapter 10.
 
-use super::error::{IterativeError, Result};
+use super::error::{Error, Result};
 use super::matrix::CsrMatrix;
 use crate::lapack;
 
@@ -54,7 +54,7 @@ impl JacobiPrecond {
         let mut inv_diag = Vec::with_capacity(diag.len());
         for d in diag {
             if d == 0.0 || !d.is_finite() {
-                return Err(IterativeError::SingularPreconditioner("zero or non-finite diagonal entry in Jacobi"));
+                return Err(Error::SingularPreconditioner("zero or non-finite diagonal entry in Jacobi"));
             }
             inv_diag.push(1.0 / d);
         }
@@ -97,7 +97,7 @@ impl BlockJacobiPrecond {
     /// Extracts and inverts all diagonal blocks of size `block_size`.
     pub(crate) fn setup(a: &CsrMatrix, block_size: usize) -> Result<Self> {
         if block_size == 0 {
-            return Err(IterativeError::InvalidConfig("block_size must be >= 1"));
+            return Err(Error::InvalidConfig("block_size must be >= 1"));
         }
         let n = a.nrows;
         let n_full = n / block_size;
@@ -228,7 +228,7 @@ pub(crate) fn invert_small_row_major(src: &[f64], dim: usize, dst: &mut [f64]) -
         1 => {
             let d = src[0];
             if d == 0.0 || !d.is_finite() {
-                return Err(IterativeError::SingularPreconditioner("singular 1x1 diagonal block"));
+                return Err(Error::SingularPreconditioner("singular 1x1 diagonal block"));
             }
             dst[0] = 1.0 / d;
             Ok(())
@@ -236,7 +236,7 @@ pub(crate) fn invert_small_row_major(src: &[f64], dim: usize, dst: &mut [f64]) -
         2 => {
             let det = src[0] * src[3] - src[1] * src[2];
             if det == 0.0 || !det.is_finite() {
-                return Err(IterativeError::SingularPreconditioner("singular 2x2 diagonal block"));
+                return Err(Error::SingularPreconditioner("singular 2x2 diagonal block"));
             }
             let inv_det = 1.0 / det;
             dst[0] = src[3] * inv_det;
@@ -261,7 +261,7 @@ pub(crate) fn invert_small_row_major(src: &[f64], dim: usize, dst: &mut [f64]) -
             let c02 = a10 * a21 - a11 * a20;
             let det = a00 * c00 + a01 * c01 + a02 * c02;
             if det == 0.0 || !det.is_finite() {
-                return Err(IterativeError::SingularPreconditioner("singular 3x3 diagonal block"));
+                return Err(Error::SingularPreconditioner("singular 3x3 diagonal block"));
             }
             let inv_det = 1.0 / det;
             dst[0] = c00 * inv_det;
@@ -283,8 +283,8 @@ pub(crate) fn invert_small_row_major(src: &[f64], dim: usize, dst: &mut [f64]) -
                     col_major[r + c * dim] = src[r * dim + c];
                 }
             }
-            let (ipiv, _det) = lapack::dgetrf(&mut col_major, dim).map_err(|_| IterativeError::SingularPreconditioner("singular diagonal block"))?;
-            lapack::dgetri(&mut col_major, dim, &ipiv).map_err(|_| IterativeError::SingularPreconditioner("singular diagonal block"))?;
+            let (ipiv, _det) = lapack::dgetrf(&mut col_major, dim).map_err(|_| Error::SingularPreconditioner("singular diagonal block"))?;
+            lapack::dgetri(&mut col_major, dim, &ipiv).map_err(|_| Error::SingularPreconditioner("singular diagonal block"))?;
             for r in 0..dim {
                 for c in 0..dim {
                     dst[r * dim + c] = col_major[r + c * dim];
@@ -311,7 +311,7 @@ impl SsorPrecond {
     /// Precomputes diagonal positions and inverse diagonal entries of `a`.
     pub(crate) fn setup(a: &CsrMatrix, omega: f64) -> Result<Self> {
         if !omega.is_finite() || omega <= 0.0 || omega >= 2.0 {
-            return Err(IterativeError::InvalidConfig("SSOR omega must be in (0, 2)"));
+            return Err(Error::InvalidConfig("SSOR omega must be in (0, 2)"));
         }
         let n = a.nrows;
         let raw_pos = a.find_diagonal_positions();
@@ -319,10 +319,10 @@ impl SsorPrecond {
         let mut inv_diag = Vec::with_capacity(n);
 
         for (i, pos_opt) in raw_pos.into_iter().enumerate() {
-            let pos = pos_opt.ok_or(IterativeError::SingularPreconditioner("missing diagonal entry in SSOR"))?;
+            let pos = pos_opt.ok_or(Error::SingularPreconditioner("missing diagonal entry in SSOR"))?;
             let d = a.values[pos];
             if d == 0.0 || !d.is_finite() {
-                return Err(IterativeError::SingularPreconditioner("zero diagonal entry in SSOR"));
+                return Err(Error::SingularPreconditioner("zero diagonal entry in SSOR"));
             }
             let _ = i;
             diag_pos.push(pos);

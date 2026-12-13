@@ -1,13 +1,13 @@
-//! Error types for the sparse iterative solvers.
+//! Error types for the iterative sparse solvers.
 
 use core::fmt;
 
-/// Result alias for [`crate::sparse::iterative`] routines.
-pub type Result<T> = core::result::Result<T, IterativeError>;
+/// Result alias for [`crate::iterative`] routines.
+pub type Result<T> = core::result::Result<T, Error>;
 
-/// Errors returned by [`crate::sparse::iterative`] setup and solve routines.
+/// Errors returned by [`crate::iterative`] setup and solve routines.
 #[derive(Clone, Debug, PartialEq)]
-pub enum IterativeError {
+pub enum Error {
     /// A matrix, vector, or index array had inconsistent or invalid dimensions.
     BadShape(&'static str),
     /// A matrix entry, right-hand side entry, or initial guess was NaN or infinite.
@@ -16,7 +16,7 @@ pub enum IterativeError {
     InvalidConfig(&'static str),
     /// Setup failed because a diagonal entry, diagonal block, pivot, or coarse matrix was singular.
     SingularPreconditioner(&'static str),
-    /// A Krylov iteration encountered numerical breakdown (for example, a non-positive curvature in PCG).
+    /// A Krylov iteration encountered numerical breakdown (for example, non-positive curvature in PCG).
     Breakdown {
         /// Name of the Krylov method where breakdown occurred.
         method: &'static str,
@@ -30,11 +30,11 @@ pub enum IterativeError {
         /// Final true relative residual `||b - A x||_2 / ||b||_2`.
         rel_residual: f64,
     },
-    /// `solve` was called before `setup_*`.
+    /// `solve*` was called before `setup_*`.
     NotSetup,
 }
 
-impl fmt::Display for IterativeError {
+impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::BadShape(msg) => write!(f, "invalid sparse matrix or vector shape: {msg}"),
@@ -55,4 +55,4 @@ impl fmt::Display for IterativeError {
     }
 }
 
-impl std::error::Error for IterativeError {}
+impl std::error::Error for Error {}

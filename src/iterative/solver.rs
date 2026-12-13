@@ -1,19 +1,19 @@
-//! Unified [`IterativeSolver`] handle and [`IterativeConfig`] presets.
+//! Unified [`Solver`] handle and [`Config`] presets.
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use std::time::Instant;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use web_time::Instant;
 
-use super::error::{IterativeError, Result};
+use super::error::{Error, Result};
 use super::krylov::{KrylovWorkspace, Method, solve_bicgstab, solve_gmres, solve_pcg};
 use super::matrix::{CscView, CsrMatrix, CsrView};
 use super::precond_amg::{AmgParams, AmgPrecond};
 use super::precond_basic::{BlockJacobiPrecond, IdentityPrecond, JacobiPrecond, PrecondOp, SsorPrecond};
 use super::precond_ilu::{Ilu0Precond, IlutParams, IlutPrecond};
-use super::stats::IterativeStats;
+use super::stats::Stats;
 
-/// Preconditioner choice for [`IterativeSolver`].
+/// Preconditioner choice for [`Solver`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Preconditioner {
     /// No preconditioning (`M = I`).
@@ -39,9 +39,9 @@ pub enum Preconditioner {
     Amg(AmgParams),
 }
 
-/// Complete configuration for [`IterativeSolver`].
+/// Complete configuration for [`Solver`].
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct IterativeConfig {
+pub struct Config {
     /// Krylov iteration method (`Pcg`, `BiCgStab`, or `Gmres`).
     pub method: Method,
     /// Preconditioner applied inside the Krylov loop.
@@ -52,23 +52,28 @@ pub struct IterativeConfig {
     pub abs_tol: f64,
     /// Maximum Krylov iterations (`0` selects an automatic cap `n.clamp(500, 5_000)`).
     pub max_iterations: usize,
+    /// When `true`, equilibrates `A` before preconditioning (symmetric diagonal scaling for `Pcg`;
+    /// 3-pass Ruiz infinity-norm row/column scaling for `BiCgStab`/`Gmres`).
+    pub equilibrate: bool,
 }
 
-impl Default for IterativeConfig {
+impl Default for Config {
     fn default() -> Self {
-        Self::spd_auto(1)
+        Self::spd(1)
     }
 }
 
-impl IterativeConfig {
-    /// Preset for symmetric positive-definite (SPD) systems using `PCG + SA-AMG(block_size)`.
-    pub fn spd_auto(block_size: usize) -> Self {
+impl Config {
+    /// Default preset for symmetric positive-definite (SPD) systems (`PCG + SA-AMG(block_size)`).
+    #[inline]
+    pub fn spd(block_size: usize) -> Self {
         Self::pcg_amg(block_size)
     }
 
-    /// Preset for general non-symmetric or indefinite saddle-point (KKT) systems using
-    /// right-preconditioned `GMRES(50) + ILUTP`.
-    pub fn general_auto() -> Self {
+    /// Default preset for general non-symmetric or indefinite saddle-point (KKT) systems
+    /// (`GMRES(50) + ILUTP`).
+    #[inline]
+    pub fn general() -> Self {
         Self::gmres_ilut()
     }
 
@@ -80,6 +85,7 @@ impl IterativeConfig {
             rel_tol: 1.0e-10,
             abs_tol: 1.0e-14,
             max_iterations: 2_000,
+            equilibrate: false,
         }
     }
 
@@ -91,6 +97,7 @@ impl IterativeConfig {
             rel_tol: 1.0e-10,
             abs_tol: 1.0e-14,
             max_iterations: 0,
+            equilibrate: false,
         }
     }
 
@@ -102,6 +109,7 @@ impl IterativeConfig {
             rel_tol: 1.0e-10,
             abs_tol: 1.0e-14,
             max_iterations: 0,
+            equilibrate: false,
         }
     }
 
@@ -113,6 +121,7 @@ impl IterativeConfig {
             rel_tol: 1.0e-10,
             abs_tol: 1.0e-14,
             max_iterations: 2_000,
+            equilibrate: false,
         }
     }
 
@@ -124,19 +133,48 @@ impl IterativeConfig {
             rel_tol: 1.0e-10,
             abs_tol: 1.0e-14,
             max_iterations: 2_000,
+            equilibrate: false,
         }
+    }
+
+    /// Sets the target relative residual tolerance.
+    #[inline]
+    pub fn with_rel_tol(mut self, rel_tol: f64) -> Self {
+        self.rel_tol = rel_tol;
+        self
+    }
+
+    /// Sets the absolute residual floor.
+    #[inline]
+    pub fn with_abs_tol(mut self, abs_tol: f64) -> Self {
+        self.abs_tol = abs_tol;
+        self
+    }
+
+    /// Sets the maximum number of Krylov iterations (`0` chooses an automatic cap).
+    #[inline]
+    pub fn with_max_iterations(mut self, max_iterations: usize) -> Self {
+        self.max_iterations = max_iterations;
+        self
+    }
+
+    /// Enables or disables matrix equilibration before preconditioning and solve.
+    #[inline]
+    pub fn with_equilibration(mut self, equilibrate: bool) -> Self {
+        self.equilibrate = equilibrate;
+        self
     }
 
     fn validate(&self) -> Result<()> {
         if !self.rel_tol.is_finite() || self.rel_tol < 0.0 {
-            return Err(IterativeError::InvalidConfig("rel_tol must be finite and >= 0"));
+            return Err(Error::InvalidConfig("rel_tol must be finite and >= 0"));
         }
         if !self.abs_tol.is_finite() || self.abs_tol < 0.0 {
-            return Err(IterativeError::InvalidConfig("abs_tol must be finite and >= 0"));
+            return Err(Error::InvalidConfig("abs_tol must be finite and >= 0"));
         }
         if let Method::Gmres { restart } = self.method {
             if restart == 0 {
-                return Err(IterativeError::InvalidConfig("GMRES restart must be >= 1"));
+                return Err(Error::InvalidConfig("GMRES restart must be >= 1"));
             }
         }
         Ok(())
@@ -168,42 +206,76 @@ impl BuiltPrecond {
     }
 }
 
-/// Reusable sparse iterative linear solver handle.
+#[derive(Clone, Debug)]
+struct Equilibration {
+    row_scale: Vec<f64>,
+    col_scale: Vec<f64>,
+    rhs_scaled: Vec<f64>,
+    x_scaled: Vec<f64>,
+}
+
+/// Reusable iterative sparse linear solver handle.
 ///
 /// Call [`Self::setup_csc`], [`Self::setup_symmetric_csc`], or [`Self::setup_csr`] once to
 /// ingest `A` and construct the preconditioner, then call [`Self::solve`],
 /// [`Self::solve_in_place`], or [`Self::solve_warm`] for one or many right-hand sides with
 /// zero heap allocation inside the Krylov iteration loop.
+///
+/// For single-RHS convenience, use [`Self::solve_csc`], [`Self::solve_symmetric_csc`], or
+/// [`Self::solve_csr`].
 #[derive(Clone, Debug)]
-pub struct IterativeSolver {
-    config: IterativeConfig,
+pub struct Solver {
+    config: Config,
     matrix: Option<CsrMatrix>,
+    equil: Option<Equilibration>,
     precond: Option<BuiltPrecond>,
     workspace: KrylovWorkspace,
-    stats: Option<IterativeStats>,
+    stats: Option<Stats>,
 }
 
-impl IterativeSolver {
+impl Solver {
     /// Creates a new solver handle with the given configuration.
-    pub fn new(config: IterativeConfig) -> Self {
+    pub fn new(config: Config) -> Self {
         Self {
             config,
             matrix: None,
+            equil: None,
             precond: None,
             workspace: KrylovWorkspace::default(),
             stats: None,
         }
     }
 
-    /// Returns the active [`IterativeConfig`].
+    /// One-shot convenience helper: sets up from general CSC and solves `A x = rhs` in place.
+    pub fn solve_csc(config: Config, col_ptr: &[usize], row_idx: &[usize], values: &[f64], rhs_and_sol: &mut [f64]) -> Result<Stats> {
+        let mut solver = Self::new(config);
+        solver.setup_csc(col_ptr, row_idx, values)?;
+        solver.solve_in_place(rhs_and_sol)
+    }
+
+    /// One-shot convenience helper: sets up from symmetric CSC (no transpose) and solves in place.
+    pub fn solve_symmetric_csc(config: Config, col_ptr: &[usize], row_idx: &[usize], values: &[f64], rhs_and_sol: &mut [f64]) -> Result<Stats> {
+        let mut solver = Self::new(config);
+        solver.setup_symmetric_csc(col_ptr, row_idx, values)?;
+        solver.solve_in_place(rhs_and_sol)
+    }
+
+    /// One-shot convenience helper: sets up from CSR directly and solves `A x = rhs` in place.
+    pub fn solve_csr(config: Config, row_ptr: &[usize], col_idx: &[usize], values: &[f64], rhs_and_sol: &mut [f64]) -> Result<Stats> {
+        let mut solver = Self::new(config);
+        solver.setup_csr(row_ptr, col_idx, values)?;
+        solver.solve_in_place(rhs_and_sol)
+    }
+
+    /// Returns the active [`Config`].
     #[inline]
-    pub fn config(&self) -> IterativeConfig {
+    pub fn config(&self) -> Config {
         self.config
     }
 
     /// Returns statistics from the most recent `setup_*` or `solve*` call.
     #[inline]
-    pub fn stats(&self) -> Option<&IterativeStats> {
+    pub fn stats(&self) -> Option<&Stats> {
         self.stats.as_ref()
     }
 
@@ -241,7 +313,26 @@ impl IterativeSolver {
         self.finish_setup(matrix, start)
     }
 
-    fn finish_setup(&mut self, matrix: CsrMatrix, start: Instant) -> Result<()> {
+    fn finish_setup(&mut self, mut matrix: CsrMatrix, start: Instant) -> Result<()> {
+        let n = matrix.nrows;
+        let equil = if self.config.equilibrate && n > 0 {
+            let (row_scale, col_scale) = match self.config.method {
+                Method::Pcg => {
+                    let d = matrix.equilibrate_symmetric();
+                    (d.clone(), d)
+                }
+                Method::BiCgStab | Method::Gmres { .. } => matrix.equilibrate_ruiz(3),
+            };
+            Some(Equilibration {
+                row_scale,
+                col_scale,
+                rhs_scaled: vec![0.0; n],
+                x_scaled: vec![0.0; n],
+            })
+        } else {
+            None
+        };
+
         let built = match self.config.preconditioner {
             Preconditioner::Identity => BuiltPrecond::Identity(IdentityPrecond),
             Preconditioner::Jacobi => BuiltPrecond::Jacobi(JacobiPrecond::setup(&matrix)?),
@@ -253,7 +344,6 @@ impl IterativeSolver {
         };
 
         let op = built.as_op();
-        let n = matrix.nrows;
         let nnz_matrix = matrix.nnz();
         let nnz_precond = op.nnz();
         let amg_levels = op.amg_levels();
@@ -261,8 +351,9 @@ impl IterativeSolver {
 
         let setup_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         self.matrix = Some(matrix);
+        self.equil = equil;
         self.precond = Some(built);
-        self.stats = Some(IterativeStats {
+        self.stats = Some(Stats {
             setup_ns,
             solve_ns: 0,
             iterations: 0,
@@ -276,29 +367,29 @@ impl IterativeSolver {
     }
 
     /// Solves `A x = rhs` starting from `x = 0`, writing the solution into `x`.
-    pub fn solve(&mut self, rhs: &[f64], x: &mut [f64]) -> Result<IterativeStats> {
+    pub fn solve(&mut self, rhs: &[f64], x: &mut [f64]) -> Result<Stats> {
         x.fill(0.0);
         self.solve_warm(rhs, x)
     }
 
     /// Solves `A x = b` in-place, reading the right-hand side from `rhs_and_sol` and overwriting
     /// it with the solution `x` (starting from `x_0 = 0`).
-    pub fn solve_in_place(&mut self, rhs_and_sol: &mut [f64]) -> Result<IterativeStats> {
+    pub fn solve_in_place(&mut self, rhs_and_sol: &mut [f64]) -> Result<Stats> {
         let rhs = rhs_and_sol.to_vec();
         rhs_and_sol.fill(0.0);
         self.solve_warm(&rhs, rhs_and_sol)
     }
 
     /// Solves `A x = rhs` using the incoming entries of `x` as the initial guess (warm start).
-    pub fn solve_warm(&mut self, rhs: &[f64], x: &mut [f64]) -> Result<IterativeStats> {
-        let matrix = self.matrix.as_ref().ok_or(IterativeError::NotSetup)?;
-        let precond = self.precond.as_ref().ok_or(IterativeError::NotSetup)?;
+    pub fn solve_warm(&mut self, rhs: &[f64], x: &mut [f64]) -> Result<Stats> {
+        let matrix = self.matrix.as_ref().ok_or(Error::NotSetup)?;
+        let precond = self.precond.as_ref().ok_or(Error::NotSetup)?;
         let n = matrix.nrows;
         if rhs.len() != n || x.len() != n {
-            return Err(IterativeError::BadShape("rhs and x lengths must equal matrix dimension"));
+            return Err(Error::BadShape("rhs and x lengths must equal matrix dimension"));
         }
         if rhs.iter().any(|v| !v.is_finite()) || x.iter().any(|v| !v.is_finite()) {
-            return Err(IterativeError::NotFinite);
+            return Err(Error::NotFinite);
         }
 
         let max_iters = if self.config.max_iterations == 0 {
@@ -309,8 +400,31 @@ impl IterativeSolver {
 
         let start = Instant::now();
         let op = precond.as_op();
-        let outcome = match self.config.method {
-            Method::Pcg => solve_pcg(
+
+        let outcome = if let Some(eq) = self.equil.as_mut() {
+            // Solve (D_r A D_c) y = D_r b, with initial guess y_0 = D_c^{-1} x_0, then x = D_c y.
+            for i in 0..n {
+                eq.rhs_scaled[i] = eq.row_scale[i] * rhs[i];
+                eq.x_scaled[i] = x[i] / eq.col_scale[i];
+            }
+            let res = run_krylov(
+                self.config.method,
+                matrix,
+                op,
+                &eq.rhs_scaled,
+                &mut eq.x_scaled,
+                self.config.rel_tol,
+                self.config.abs_tol,
+                max_iters,
+                &mut self.workspace,
+            );
+            for i in 0..n {
+                x[i] = eq.col_scale[i] * eq.x_scaled[i];
+            }
+            res
+        } else {
+            run_krylov(
+                self.config.method,
                 matrix,
                 op,
                 rhs,
@@ -319,29 +433,9 @@ impl IterativeSolver {
                 self.config.abs_tol,
                 max_iters,
                 &mut self.workspace,
-            ),
-            Method::BiCgStab => solve_bicgstab(
-                matrix,
-                op,
-                rhs,
-                x,
-                self.config.rel_tol,
-                self.config.abs_tol,
-                max_iters,
-                &mut self.workspace,
-            ),
-            Method::Gmres { restart } => solve_gmres(
-                matrix,
-                op,
-                rhs,
-                x,
-                restart,
-                self.config.rel_tol,
-                self.config.abs_tol,
-                max_iters,
-                &mut self.workspace,
-            ),
+            )
         };
+
         let solve_ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
 
         match outcome {
@@ -359,7 +453,7 @@ impl IterativeSolver {
                 if let Some(st) = self.stats.as_mut() {
                     st.solve_ns = solve_ns;
                     st.converged = false;
-                    if let IterativeError::NonConverged { iterations, rel_residual } = err {
+                    if let Error::NonConverged { iterations, rel_residual } = err {
                         st.iterations = iterations;
                         st.rel_residual = rel_residual;
                     }
@@ -367,5 +461,23 @@ impl IterativeSolver {
                 Err(err)
             }
         }
+    }
+}
+
+fn run_krylov(
+    method: Method,
+    matrix: &CsrMatrix,
+    op: &dyn PrecondOp,
+    rhs: &[f64],
+    x: &mut [f64],
+    rel_tol: f64,
+    abs_tol: f64,
+    max_iters: usize,
+    workspace: &mut KrylovWorkspace,
+) -> Result<super::krylov::KrylovOutcome> {
+    match method {
+        Method::Pcg => solve_pcg(matrix, op, rhs, x, rel_tol, abs_tol, max_iters, workspace),
+        Method::BiCgStab => solve_bicgstab(matrix, op, rhs, x, rel_tol, abs_tol, max_iters, workspace),
+        Method::Gmres { restart } => solve_gmres(matrix, op, rhs, x, restart, rel_tol, abs_tol, max_iters, workspace),
     }
 }

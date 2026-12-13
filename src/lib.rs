@@ -1,42 +1,42 @@
 #![warn(missing_docs)]
-//! Pure-Rust BLAS, LAPACK, and sparse LU direct solver (`sparse::faer`).
+//! Pure-Rust BLAS, LAPACK, and iterative sparse linear solvers.
 //!
 //! # Layout
 //!
-//! An upstream port is a folder named after its upstream (`lapack/`,
-//! `sparse/faer/`) or a single file when all kernels share
-//! one preamble (`blas.rs`), and each holds the translated kernels plus the Rust
-//! handles, error and statistics types and the tests that expose them. Level
-//! roots (`lib.rs`, `sparse/mod.rs`) hold module declarations, crate-level
-//! re-exports and level documentation only. The C reference-parity harness
-//! (`dev_lapack.rs`, `parity.rs`) is feature-gated at the `src/` root.
+//! The crate is organized around three top-level modules:
+//!
+//! * [`blas`] — dense BLAS Level 1–3 kernels (with runtime AVX2+FMA acceleration on `x86_64`
+//!   and portable fallbacks on all targets including `wasm32`).
+//! * [`lapack`] — native dense LAPACK drivers (`dgesv`, `dgetrf`, `dgetri`, `dpotrf`, `dsyev`,
+//!   `dgesvd`, `dgeev`, `dggev`, and their complex twins).
+//! * [`iterative`] — pure-Rust iterative sparse linear solvers (`PCG`, `BiCGSTAB`, restarted
+//!   `GMRES`) with Jacobi, Block-Jacobi, SSOR, `ILU(0)`, pivoted `ILUTP`, and block-aware
+//!   Smoothed-Aggregation AMG preconditioners.
+//!
+//! The C reference-parity harness (`dev_lapack.rs`, `parity.rs`) is feature-gated at the
+//! `src/` root and is never compiled into normal builds.
 //!
 //! # Conventions
 //!
-//! * Matrices are column-major, so element `(i, j)` of an `nrow`-row matrix is at
+//! * Dense matrices are column-major, so element `(i, j)` of an `nrow`-row matrix is at
 //!   `data[i + j * nrow]`.
-//! * Indices are 0-based and lengths are `usize`, unlike the Fortran the routines
-//!   are derived from (`BLAS`/`LAPACK` are 1-based and take workspace arguments
-//!   that are an artifact of being written in Fortran, not part of the math).
-//! * Nothing takes a workspace argument. The point of a Rust implementation is
-//!   that workspace can be allocated internally.
+//! * Indices are 0-based and lengths are `usize`, unlike the Fortran routines that BLAS and
+//!   LAPACK derive from.
+//! * No routine asks the caller for a workspace buffer; workspaces are allocated and reused
+//!   internally.
 //!
 //! # Provenance and verification
 //!
-//! Each routine names the LAPACK 3.12.1 source it follows, so it can be checked
-//! against the reference. Correctness is tested for parity against the reference
-//! LAPACK where the environment provides it (the `dev_lapack` feature, a
-//! development-only harness), and against closed-form results otherwise; see the
-//! tests in each module.
+//! Each dense routine names the LAPACK 3.12.1 source it follows, so it can be checked against
+//! the reference. The iterative solvers are clean-room implementations of standard published
+//! algorithms (Saad 2003; Vaněk, Mandel & Brezina 1996; Briggs et al. 2000; Gustavson 1978).
 //!
-//! The dense routines here are derived from LAPACK and reference BLAS, which
-//! are BSD-3-Clause; `sparse::faer` follows the MIT-licensed faer project.
-//! The crate is distributed under `BSD-3-Clause`; see `LICENSE` for all
-//! copyright notices and license texts.
+//! The crate is distributed under `BSD-3-Clause`; see `LICENSE` for copyright notices and
+//! license text.
 
 pub mod blas;
+pub mod iterative;
 pub mod lapack;
-pub mod sparse;
 
 pub(crate) mod constants;
 
