@@ -1,10 +1,15 @@
-//! Sparse direct solvers.
+//! Sparse linear solvers (direct LU and iterative Krylov/AMG).
 //!
 //! [`faer`] is the general sparse LU direct solver: [`faer::SparseLu`] analyzes a
 //! compressed sparse column (CSC) pattern once and then factorizes any values on
 //! that pattern, the COLAMD ordering reduces fill, [`faer::LuMethod`] chooses a
 //! simplicial or supernodal factorization, and [`faer::SparseLuStats`] reports
 //! the structure, cost and timing.
+//!
+//! [`iterative`] is the pure-Rust sparse iterative solver suite providing
+//! [`iterative::IterativeSolver`] with PCG, BiCGSTAB, and right-preconditioned
+//! restarted GMRES paired with Jacobi, Block-Jacobi, SSOR, ILU(0), pivoted
+//! ILUTP, and block-aware Smoothed-Aggregation AMG preconditioners.
 //!
 //! # Provenance
 //!
@@ -41,3 +46,4 @@
 //! ```
 
 pub mod faer;
+pub mod iterative;
