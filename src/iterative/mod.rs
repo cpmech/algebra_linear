@@ -50,6 +50,7 @@
 mod error;
 mod krylov;
 mod matrix;
+mod parallel;
 mod precond_amg;
 mod precond_basic;
 mod precond_ilu;

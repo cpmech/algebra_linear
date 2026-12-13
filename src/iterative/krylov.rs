@@ -11,7 +11,7 @@
 //! before reporting convergence and reuses internal scratch buffers across repeated solves.
 
 use super::error::{Error, Result};
-use super::matrix::{CsrMatrix, axpy, dot, norm2};
+use super::matrix::{CsrMatrix, axpy_par, dot_par, norm2};
 use super::precond_basic::PrecondOp;
 
 /// Krylov subspace iteration method.
@@ -117,6 +117,7 @@ pub(crate) fn solve_pcg(
     abs_tol: f64,
     max_iters: usize,
     ws: &mut KrylovWorkspace,
+    threads: usize,
 ) -> Result<KrylovOutcome> {
     let n = a.nrows;
     if n == 0 {
@@ -136,7 +137,7 @@ pub(crate) fn solve_pcg(
     }
     let tol = (rel_tol * b_norm).max(abs_tol);
 
-    a.residual(b, x, &mut ws.r);
+    a.residual_par(b, x, &mut ws.r, threads);
     let mut r_norm = norm2(&ws.r);
     if r_norm <= tol {
         return Ok(KrylovOutcome {
@@ -145,9 +146,9 @@ pub(crate) fn solve_pcg(
         });
     }
 
-    precond.apply(a, &ws.r, &mut ws.z, &mut ws.precond_scratch);
+    precond.apply(a, &ws.r, &mut ws.z, &mut ws.precond_scratch, threads);
     ws.p.copy_from_slice(&ws.z);
-    let mut rz = dot(&ws.r, &ws.z);
+    let mut rz = dot_par(&ws.r, &ws.z, threads);
     if !rz.is_finite() || rz <= 0.0 {
         return Err(Error::Breakdown { method: "PCG", iteration: 0 });
     }
@@ -155,8 +156,8 @@ pub(crate) fn solve_pcg(
     let mut refreshes = 0usize;
 
     for iter in 0..max_iters {
-        a.spmv(&ws.p, &mut ws.q);
-        let pq = dot(&ws.p, &ws.q);
+        a.spmv_par(&ws.p, &mut ws.q, threads);
+        let pq = dot_par(&ws.p, &ws.q, threads);
         if !pq.is_finite() || pq <= 0.0 {
             return Err(Error::Breakdown {
                 method: "PCG",
@@ -165,8 +166,8 @@ pub(crate) fn solve_pcg(
         }
 
         let alpha = rz / pq;
-        axpy(alpha, &ws.p, x);
-        axpy(-alpha, &ws.q, &mut ws.r);
+        axpy_par(alpha, &ws.p, x, threads);
+        axpy_par(-alpha, &ws.q, &mut ws.r, threads);
 
         r_norm = norm2(&ws.r);
         if !r_norm.is_finite() {
@@ -178,7 +179,7 @@ pub(crate) fn solve_pcg(
 
         if r_norm <= tol {
             // Explicit true residual verification.
-            a.residual(b, x, &mut ws.r);
+            a.residual_par(b, x, &mut ws.r, threads);
             let true_norm = norm2(&ws.r);
             if true_norm <= tol {
                 return Ok(KrylovOutcome {
@@ -194,9 +195,9 @@ pub(crate) fn solve_pcg(
                     rel_residual: true_norm / b_norm,
                 });
             }
-            precond.apply(a, &ws.r, &mut ws.z, &mut ws.precond_scratch);
+            precond.apply(a, &ws.r, &mut ws.z, &mut ws.precond_scratch, threads);
             ws.p.copy_from_slice(&ws.z);
-            rz = dot(&ws.r, &ws.z);
+            rz = dot_par(&ws.r, &ws.z, threads);
             if !rz.is_finite() || rz <= 0.0 {
                 return Err(Error::Breakdown {
                     method: "PCG",
@@ -206,8 +207,8 @@ pub(crate) fn solve_pcg(
             continue;
         }
 
-        precond.apply(a, &ws.r, &mut ws.z, &mut ws.precond_scratch);
-        let rz_new = dot(&ws.r, &ws.z);
+        precond.apply(a, &ws.r, &mut ws.z, &mut ws.precond_scratch, threads);
+        let rz_new = dot_par(&ws.r, &ws.z, threads);
         if !rz_new.is_finite() || rz_new <= 0.0 {
             return Err(Error::Breakdown {
                 method: "PCG",
@@ -222,7 +223,7 @@ pub(crate) fn solve_pcg(
         rz = rz_new;
     }
 
-    a.residual(b, x, &mut ws.r);
+    a.residual_par(b, x, &mut ws.r, threads);
     let final_rel = norm2(&ws.r) / b_norm;
     Err(Error::NonConverged {
         iterations: max_iters,
@@ -240,6 +241,7 @@ pub(crate) fn solve_bicgstab(
     abs_tol: f64,
     max_iters: usize,
     ws: &mut KrylovWorkspace,
+    threads: usize,
 ) -> Result<KrylovOutcome> {
     let n = a.nrows;
     if n == 0 {
@@ -259,7 +261,7 @@ pub(crate) fn solve_bicgstab(
     }
     let tol = (rel_tol * b_norm).max(abs_tol);
 
-    a.residual(b, x, &mut ws.r);
+    a.residual_par(b, x, &mut ws.r, threads);
     let r0_norm = norm2(&ws.r);
     if r0_norm <= tol {
         return Ok(KrylovOutcome {
@@ -270,7 +272,7 @@ pub(crate) fn solve_bicgstab(
 
     ws.r_hat.copy_from_slice(&ws.r);
     ws.p.copy_from_slice(&ws.r);
-    let mut rho = dot(&ws.r_hat, &ws.r);
+    let mut rho = dot_par(&ws.r_hat, &ws.r, threads);
     let mut shadow_restarts = 0usize;
 
     for iter in 0..max_iters {
@@ -283,7 +285,7 @@ pub(crate) fn solve_bicgstab(
                     iteration: iter,
                 });
             }
-            a.residual(b, x, &mut ws.r);
+            a.residual_par(b, x, &mut ws.r, threads);
             let true_norm = norm2(&ws.r);
             if true_norm <= tol {
                 return Ok(KrylovOutcome {
@@ -293,7 +295,7 @@ pub(crate) fn solve_bicgstab(
             }
             ws.r_hat.copy_from_slice(&ws.r);
             ws.p.copy_from_slice(&ws.r);
-            rho = dot(&ws.r_hat, &ws.r);
+            rho = dot_par(&ws.r_hat, &ws.r, threads);
             if !rho.is_finite() || rho.abs() <= 1.0e-300 {
                 return Err(Error::Breakdown {
                     method: "BiCGSTAB",
@@ -303,10 +305,10 @@ pub(crate) fn solve_bicgstab(
         }
 
         // y = M^{-1} p, q = A y.
-        precond.apply(a, &ws.p, &mut ws.y, &mut ws.precond_scratch);
-        a.spmv(&ws.y, &mut ws.q);
+        precond.apply(a, &ws.p, &mut ws.y, &mut ws.precond_scratch, threads);
+        a.spmv_par(&ws.y, &mut ws.q, threads);
 
-        let r_hat_v = dot(&ws.r_hat, &ws.q);
+        let r_hat_v = dot_par(&ws.r_hat, &ws.q, threads);
         if !r_hat_v.is_finite() || r_hat_v.abs() <= 1.0e-300 {
             return Err(Error::Breakdown {
                 method: "BiCGSTAB",
@@ -321,8 +323,8 @@ pub(crate) fn solve_bicgstab(
         }
         let s_norm = norm2(&ws.s);
         if s_norm <= tol {
-            axpy(alpha, &ws.y, x);
-            a.residual(b, x, &mut ws.r);
+            axpy_par(alpha, &ws.y, x, threads);
+            a.residual_par(b, x, &mut ws.r, threads);
             let true_norm = norm2(&ws.r);
             if true_norm <= tol {
                 return Ok(KrylovOutcome {
@@ -332,27 +334,27 @@ pub(crate) fn solve_bicgstab(
             }
             ws.r_hat.copy_from_slice(&ws.r);
             ws.p.copy_from_slice(&ws.r);
-            rho = dot(&ws.r_hat, &ws.r);
+            rho = dot_par(&ws.r_hat, &ws.r, threads);
             continue;
         }
 
         // z = M^{-1} s, t = A z.
-        precond.apply(a, &ws.s, &mut ws.z, &mut ws.precond_scratch);
-        a.spmv(&ws.z, &mut ws.t);
+        precond.apply(a, &ws.s, &mut ws.z, &mut ws.precond_scratch, threads);
+        a.spmv_par(&ws.z, &mut ws.t, threads);
 
-        let tt = dot(&ws.t, &ws.t);
+        let tt = dot_par(&ws.t, &ws.t, threads);
         if !tt.is_finite() || tt <= 1.0e-300 {
             return Err(Error::Breakdown {
                 method: "BiCGSTAB",
                 iteration: iter,
             });
         }
-        let ts = dot(&ws.t, &ws.s);
+        let ts = dot_par(&ws.t, &ws.s, threads);
         let omega = ts / tt;
         if !omega.is_finite() || omega.abs() <= 1.0e-300 {
             // Update with alpha step and restart shadow residual.
-            axpy(alpha, &ws.y, x);
-            a.residual(b, x, &mut ws.r);
+            axpy_par(alpha, &ws.y, x, threads);
+            a.residual_par(b, x, &mut ws.r, threads);
             let true_norm = norm2(&ws.r);
             if true_norm <= tol {
                 return Ok(KrylovOutcome {
@@ -369,7 +371,7 @@ pub(crate) fn solve_bicgstab(
             }
             ws.r_hat.copy_from_slice(&ws.r);
             ws.p.copy_from_slice(&ws.r);
-            rho = dot(&ws.r_hat, &ws.r);
+            rho = dot_par(&ws.r_hat, &ws.r, threads);
             continue;
         }
 
@@ -389,7 +391,7 @@ pub(crate) fn solve_bicgstab(
             });
         }
         if r_norm <= tol {
-            a.residual(b, x, &mut ws.r);
+            a.residual_par(b, x, &mut ws.r, threads);
             let true_norm = norm2(&ws.r);
             if true_norm <= tol {
                 return Ok(KrylovOutcome {
@@ -399,16 +401,16 @@ pub(crate) fn solve_bicgstab(
             }
             ws.r_hat.copy_from_slice(&ws.r);
             ws.p.copy_from_slice(&ws.r);
-            rho = dot(&ws.r_hat, &ws.r);
+            rho = dot_par(&ws.r_hat, &ws.r, threads);
             continue;
         }
 
-        let rho_new = dot(&ws.r_hat, &ws.r);
+        let rho_new = dot_par(&ws.r_hat, &ws.r, threads);
         let beta = (rho_new / rho) * (alpha / omega);
         if !beta.is_finite() {
             ws.r_hat.copy_from_slice(&ws.r);
             ws.p.copy_from_slice(&ws.r);
-            rho = dot(&ws.r_hat, &ws.r);
+            rho = dot_par(&ws.r_hat, &ws.r, threads);
             continue;
         }
 
@@ -418,7 +420,7 @@ pub(crate) fn solve_bicgstab(
         rho = rho_new;
     }
 
-    a.residual(b, x, &mut ws.r);
+    a.residual_par(b, x, &mut ws.r, threads);
     let final_rel = norm2(&ws.r) / b_norm;
     Err(Error::NonConverged {
         iterations: max_iters,
@@ -438,6 +440,7 @@ pub(crate) fn solve_gmres(
     abs_tol: f64,
     max_iters: usize,
     ws: &mut KrylovWorkspace,
+    threads: usize,
 ) -> Result<KrylovOutcome> {
     let n = a.nrows;
     if n == 0 {
@@ -465,7 +468,7 @@ pub(crate) fn solve_gmres(
     let mut total_iters = 0usize;
 
     loop {
-        a.residual(b, x, &mut ws.r);
+        a.residual_par(b, x, &mut ws.r, threads);
         let beta = norm2(&ws.r);
         if !beta.is_finite() {
             return Err(Error::Breakdown {
@@ -506,17 +509,17 @@ pub(crate) fn solve_gmres(
 
             // z = M^{-1} v_j, q = A z.
             let vj_start = j * n;
-            precond.apply(a, &ws.gmres_v[vj_start..vj_start + n], &mut ws.z, &mut ws.precond_scratch);
-            a.spmv(&ws.z, &mut ws.q);
+            precond.apply(a, &ws.gmres_v[vj_start..vj_start + n], &mut ws.z, &mut ws.precond_scratch, threads);
+            a.spmv_par(&ws.z, &mut ws.q, threads);
 
             let norm_before = norm2(&ws.q);
 
             // Modified Gram-Schmidt pass 1.
             for i in 0..=j {
                 let vi = &ws.gmres_v[i * n..(i + 1) * n];
-                let hij = dot(vi, &ws.q);
+                let hij = dot_par(vi, &ws.q, threads);
                 ws.gmres_h[i + j * h_rows] = hij;
-                axpy(-hij, vi, &mut ws.q);
+                axpy_par(-hij, vi, &mut ws.q, threads);
             }
 
             // DGKS reorthogonalization pass 2 when cancellation occurred.
@@ -524,9 +527,9 @@ pub(crate) fn solve_gmres(
             if h_next < core::f64::consts::FRAC_1_SQRT_2 * norm_before {
                 for i in 0..=j {
                     let vi = &ws.gmres_v[i * n..(i + 1) * n];
-                    let dh = dot(vi, &ws.q);
+                    let dh = dot_par(vi, &ws.q, threads);
                     ws.gmres_h[i + j * h_rows] += dh;
-                    axpy(-dh, vi, &mut ws.q);
+                    axpy_par(-dh, vi, &mut ws.q, threads);
                 }
                 h_next = norm2(&ws.q);
             }
@@ -594,14 +597,14 @@ pub(crate) fn solve_gmres(
             let yc = ws.gmres_y[col];
             if yc != 0.0 {
                 let vc = &ws.gmres_v[col * n..(col + 1) * n];
-                axpy(yc, vc, &mut ws.p);
+                axpy_par(yc, vc, &mut ws.p, threads);
             }
         }
-        precond.apply(a, &ws.p, &mut ws.z, &mut ws.precond_scratch);
-        axpy(1.0, &ws.z, x);
+        precond.apply(a, &ws.p, &mut ws.z, &mut ws.precond_scratch, threads);
+        axpy_par(1.0, &ws.z, x, threads);
 
         if happy_breakdown {
-            a.residual(b, x, &mut ws.r);
+            a.residual_par(b, x, &mut ws.r, threads);
             let true_norm = norm2(&ws.r);
             if true_norm <= tol {
                 return Ok(KrylovOutcome {

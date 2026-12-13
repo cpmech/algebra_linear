@@ -8,6 +8,7 @@ use web_time::Instant;
 use super::error::{Error, Result};
 use super::krylov::{KrylovWorkspace, Method, solve_bicgstab, solve_gmres, solve_pcg};
 use super::matrix::{CscView, CsrMatrix, CsrView};
+use super::parallel::resolve_threads;
 use super::precond_amg::{AmgParams, AmgPrecond};
 use super::precond_basic::{BlockJacobiPrecond, IdentityPrecond, JacobiPrecond, PrecondOp, SsorPrecond};
 use super::precond_ilu::{Ilu0Precond, IlutParams, IlutPrecond};
@@ -55,6 +56,9 @@ pub struct Config {
     /// When `true`, equilibrates `A` before preconditioning (symmetric diagonal scaling for `Pcg`;
     /// 3-pass Ruiz infinity-norm row/column scaling for `BiCgStab`/`Gmres`).
     pub equilibrate: bool,
+    /// Number of worker threads for parallel setup and solve kernels (`0` = automatic via
+    /// `std::thread::available_parallelism()`, capped at 8; `1` = single-threaded; ignored on `wasm32`).
+    pub num_threads: usize,
 }
 
 impl Default for Config {
@@ -86,6 +90,7 @@ impl Config {
             abs_tol: 1.0e-14,
             max_iterations: 2_000,
             equilibrate: false,
+            num_threads: 0,
         }
     }
 
@@ -98,6 +103,7 @@ impl Config {
             abs_tol: 1.0e-14,
             max_iterations: 0,
             equilibrate: false,
+            num_threads: 0,
         }
     }
 
@@ -110,6 +116,7 @@ impl Config {
             abs_tol: 1.0e-14,
             max_iterations: 0,
             equilibrate: false,
+            num_threads: 0,
         }
     }
 
@@ -122,6 +129,7 @@ impl Config {
             abs_tol: 1.0e-14,
             max_iterations: 2_000,
             equilibrate: false,
+            num_threads: 0,
         }
     }
 
@@ -134,6 +142,7 @@ impl Config {
             abs_tol: 1.0e-14,
             max_iterations: 2_000,
             equilibrate: false,
+            num_threads: 0,
         }
     }
 
@@ -162,6 +171,13 @@ impl Config {
     #[inline]
     pub fn with_equilibration(mut self, equilibrate: bool) -> Self {
         self.equilibrate = equilibrate;
+        self
+    }
+
+    /// Sets the thread count (`0` = automatic, `1` = single-threaded).
+    #[inline]
+    pub fn with_num_threads(mut self, num_threads: usize) -> Self {
+        self.num_threads = num_threads;
         self
     }
 
@@ -333,6 +349,7 @@ impl Solver {
             None
         };
 
+        let threads = resolve_threads(self.config.num_threads);
         let built = match self.config.preconditioner {
             Preconditioner::Identity => BuiltPrecond::Identity(IdentityPrecond),
             Preconditioner::Jacobi => BuiltPrecond::Jacobi(JacobiPrecond::setup(&matrix)?),
@@ -340,7 +357,7 @@ impl Solver {
             Preconditioner::Ssor { omega } => BuiltPrecond::Ssor(SsorPrecond::setup(&matrix, omega)?),
             Preconditioner::Ilu0 => BuiltPrecond::Ilu0(Ilu0Precond::setup(&matrix)?),
             Preconditioner::Ilut(params) => BuiltPrecond::Ilut(IlutPrecond::setup(&matrix, params)?),
-            Preconditioner::Amg(params) => BuiltPrecond::Amg(AmgPrecond::setup(&matrix, params)?),
+            Preconditioner::Amg(params) => BuiltPrecond::Amg(AmgPrecond::setup(&matrix, params, threads)?),
         };
 
         let op = built.as_op();
@@ -400,6 +417,7 @@ impl Solver {
 
         let start = Instant::now();
         let op = precond.as_op();
+        let threads = resolve_threads(self.config.num_threads);
 
         let outcome = if let Some(eq) = self.equil.as_mut() {
             // Solve (D_r A D_c) y = D_r b, with initial guess y_0 = D_c^{-1} x_0, then x = D_c y.
@@ -417,6 +435,7 @@ impl Solver {
                 self.config.abs_tol,
                 max_iters,
                 &mut self.workspace,
+                threads,
             );
             for i in 0..n {
                 x[i] = eq.col_scale[i] * eq.x_scaled[i];
@@ -433,6 +452,7 @@ impl Solver {
                 self.config.abs_tol,
                 max_iters,
                 &mut self.workspace,
+                threads,
             )
         };
 
@@ -474,10 +494,11 @@ fn run_krylov(
     abs_tol: f64,
     max_iters: usize,
     workspace: &mut KrylovWorkspace,
+    threads: usize,
 ) -> Result<super::krylov::KrylovOutcome> {
     match method {
-        Method::Pcg => solve_pcg(matrix, op, rhs, x, rel_tol, abs_tol, max_iters, workspace),
-        Method::BiCgStab => solve_bicgstab(matrix, op, rhs, x, rel_tol, abs_tol, max_iters, workspace),
-        Method::Gmres { restart } => solve_gmres(matrix, op, rhs, x, restart, rel_tol, abs_tol, max_iters, workspace),
+        Method::Pcg => solve_pcg(matrix, op, rhs, x, rel_tol, abs_tol, max_iters, workspace, threads),
+        Method::BiCgStab => solve_bicgstab(matrix, op, rhs, x, rel_tol, abs_tol, max_iters, workspace, threads),
+        Method::Gmres { restart } => solve_gmres(matrix, op, rhs, x, restart, rel_tol, abs_tol, max_iters, workspace, threads),
     }
 }

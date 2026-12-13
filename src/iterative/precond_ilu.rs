@@ -123,7 +123,7 @@ impl Ilu0Precond {
 }
 
 impl PrecondOp for Ilu0Precond {
-    fn apply(&self, _a: &CsrMatrix, r: &[f64], z: &mut [f64], _scratch: &mut [f64]) {
+    fn apply(&self, _a: &CsrMatrix, r: &[f64], z: &mut [f64], _scratch: &mut [f64], _threads: usize) {
         let n = self.n;
         // Forward substitution: unit lower L y = r.
         for i in 0..n {
@@ -408,7 +408,7 @@ impl IlutPrecond {
 }
 
 impl PrecondOp for IlutPrecond {
-    fn apply(&self, _a: &CsrMatrix, r: &[f64], z: &mut [f64], scratch: &mut [f64]) {
+    fn apply(&self, _a: &CsrMatrix, r: &[f64], z: &mut [f64], scratch: &mut [f64], _threads: usize) {
         let n = self.n;
         let y = &mut scratch[..n];
 

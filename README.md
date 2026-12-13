@@ -42,7 +42,10 @@ so it can be checked against LAPACK 3.12.1.
 or `setup_csr`) and solves one or many right-hand sides (`solve`, `solve_in_place`,
 or warm-started `solve_warm`) with zero heap allocations inside the Krylov loop.
 One-shot helpers (`Solver::solve_csc`, `Solver::solve_symmetric_csc`,
-`Solver::solve_csr`) cover single-RHS calls.
+`Solver::solve_csr`) cover single-RHS calls. Large matrices automatically run in
+parallel via `std::thread::scope` (zero external dependencies, `#![forbid(unsafe_code)]`,
+deterministic, and single-threaded on `wasm32`); configure the thread count with
+`Config::with_num_threads` (`0` = automatic up to 8 threads, `1` = single-threaded).
 
 ```rust
 use algebra_linear::iterative::{Config, Solver};

@@ -4,12 +4,13 @@
 
 use super::error::{Error, Result};
 use super::matrix::CsrMatrix;
+use super::parallel::{aligned_ranges, effective_threads_for_len, par_chunks_mut_ranges};
 use crate::lapack;
 
 /// Internal preconditioner operator applied inside Krylov solvers.
 pub(crate) trait PrecondOp {
     /// Applies `z = M^{-1} r` without heap allocation, using `scratch` (of length `scratch_len()`).
-    fn apply(&self, a: &CsrMatrix, r: &[f64], z: &mut [f64], scratch: &mut [f64]);
+    fn apply(&self, a: &CsrMatrix, r: &[f64], z: &mut [f64], scratch: &mut [f64], threads: usize);
 
     /// Total number of stored numerical entries in the preconditioner.
     fn nnz(&self) -> usize;
@@ -31,7 +32,7 @@ pub(crate) struct IdentityPrecond;
 
 impl PrecondOp for IdentityPrecond {
     #[inline]
-    fn apply(&self, _a: &CsrMatrix, r: &[f64], z: &mut [f64], _scratch: &mut [f64]) {
+    fn apply(&self, _a: &CsrMatrix, r: &[f64], z: &mut [f64], _scratch: &mut [f64], _threads: usize) {
         z.copy_from_slice(r);
     }
 
@@ -64,10 +65,21 @@ impl JacobiPrecond {
 
 impl PrecondOp for JacobiPrecond {
     #[inline]
-    fn apply(&self, _a: &CsrMatrix, r: &[f64], z: &mut [f64], _scratch: &mut [f64]) {
-        for ((zi, &ri), &inv_d) in z.iter_mut().zip(r.iter()).zip(self.inv_diag.iter()) {
-            *zi = inv_d * ri;
+    fn apply(&self, _a: &CsrMatrix, r: &[f64], z: &mut [f64], _scratch: &mut [f64], threads: usize) {
+        let nt = effective_threads_for_len(z.len(), threads);
+        if nt <= 1 {
+            for ((zi, &ri), &inv_d) in z.iter_mut().zip(r.iter()).zip(self.inv_diag.iter()) {
+                *zi = inv_d * ri;
+            }
+            return;
         }
+        let ranges = aligned_ranges(z.len(), nt, 64);
+        let inv_diag = &self.inv_diag;
+        par_chunks_mut_ranges(z, &ranges, |_idx, r0, r1, z_chunk| {
+            for ((zi, &ri), &inv_d) in z_chunk.iter_mut().zip(r[r0..r1].iter()).zip(inv_diag[r0..r1].iter()) {
+                *zi = inv_d * ri;
+            }
+        });
     }
 
     #[inline]
@@ -132,9 +144,79 @@ impl BlockJacobiPrecond {
 }
 
 impl PrecondOp for BlockJacobiPrecond {
-    fn apply(&self, _a: &CsrMatrix, r: &[f64], z: &mut [f64], _scratch: &mut [f64]) {
+    fn apply(&self, _a: &CsrMatrix, r: &[f64], z: &mut [f64], _scratch: &mut [f64], threads: usize) {
         let bs = self.block_size;
         let n_full = self.n / bs;
+        let nt = effective_threads_for_len(self.n, threads);
+
+        if nt > 1 && n_full >= nt {
+            let full_len = n_full * bs;
+            let ranges = aligned_ranges(full_len, nt, bs);
+            let inv_blocks = &self.inv_blocks;
+            let bs2 = bs * bs;
+            par_chunks_mut_ranges(&mut z[..full_len], &ranges, |_idx, r0, r1, z_chunk| {
+                let b_start = r0 / bs;
+                let b_end = r1 / bs;
+                match bs {
+                    1 => {
+                        for i in r0..r1 {
+                            z_chunk[i - r0] = inv_blocks[i] * r[i];
+                        }
+                    }
+                    2 => {
+                        for b in b_start..b_end {
+                            let i = 2 * b;
+                            let loc = i - r0;
+                            let m = &inv_blocks[4 * b..4 * b + 4];
+                            let r0v = r[i];
+                            let r1v = r[i + 1];
+                            z_chunk[loc] = m[0] * r0v + m[1] * r1v;
+                            z_chunk[loc + 1] = m[2] * r0v + m[3] * r1v;
+                        }
+                    }
+                    3 => {
+                        for b in b_start..b_end {
+                            let i = 3 * b;
+                            let loc = i - r0;
+                            let m = &inv_blocks[9 * b..9 * b + 9];
+                            let r0v = r[i];
+                            let r1v = r[i + 1];
+                            let r2v = r[i + 2];
+                            z_chunk[loc] = m[0] * r0v + m[1] * r1v + m[2] * r2v;
+                            z_chunk[loc + 1] = m[3] * r0v + m[4] * r1v + m[5] * r2v;
+                            z_chunk[loc + 2] = m[6] * r0v + m[7] * r1v + m[8] * r2v;
+                        }
+                    }
+                    _ => {
+                        for b in b_start..b_end {
+                            let base = b * bs;
+                            let loc = base - r0;
+                            let m = &inv_blocks[b * bs2..(b + 1) * bs2];
+                            for row in 0..bs {
+                                let mut sum = 0.0;
+                                let m_row = &m[row * bs..(row + 1) * bs];
+                                for col in 0..bs {
+                                    sum += m_row[col] * r[base + col];
+                                }
+                                z_chunk[loc + row] = sum;
+                            }
+                        }
+                    }
+                }
+            });
+            if self.rem_size > 0 {
+                let base = n_full * bs;
+                let rs = self.rem_size;
+                for row in 0..rs {
+                    let mut sum = 0.0;
+                    for col in 0..rs {
+                        sum += self.rem_inv[row * rs + col] * r[base + col];
+                    }
+                    z[base + row] = sum;
+                }
+            }
+            return;
+        }
 
         match bs {
             1 => {
@@ -334,7 +416,7 @@ impl SsorPrecond {
 }
 
 impl PrecondOp for SsorPrecond {
-    fn apply(&self, a: &CsrMatrix, r: &[f64], z: &mut [f64], _scratch: &mut [f64]) {
+    fn apply(&self, a: &CsrMatrix, r: &[f64], z: &mut [f64], _scratch: &mut [f64], _threads: usize) {
         let n = a.nrows;
         let omega = self.omega;
         let col_idx = &a.col_idx;

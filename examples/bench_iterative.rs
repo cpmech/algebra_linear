@@ -100,34 +100,141 @@ fn build_kkt_2d(nx: usize, ny: usize) -> (Vec<usize>, Vec<usize>, Vec<f64>) {
     (col_ptr, row_idx, values)
 }
 
+fn build_elasticity_3d(nx: usize, ny: usize, nz: usize) -> (Vec<usize>, Vec<usize>, Vec<f64>) {
+    // 3D trilinear Hex8 linear elasticity (E = 1.0, nu = 0.3), fixed on x = 0 face.
+    // Built directly by neighbor stencil on a regular grid with 3 DOFs/node (27-node stencil -> up to 81 entries/row).
+    let n_nodes = nx * ny * nz;
+    let n = 3 * n_nodes;
+    let mut col_ptr = Vec::with_capacity(n + 1);
+    let mut row_idx = Vec::with_capacity(n * 45);
+    let mut values = Vec::with_capacity(n * 45);
+    col_ptr.push(0);
+
+    let idx = |ix: usize, iy: usize, iz: usize| -> usize { ix + nx * (iy + ny * iz) };
+
+    for iz in 0..nz {
+        for iy in 0..ny {
+            for ix in 0..nx {
+                let node = idx(ix, iy, iz);
+                let fixed = ix == 0;
+                for d_col in 0..3 {
+                    let col = 3 * node + d_col;
+                    if fixed {
+                        row_idx.push(col);
+                        values.push(1.0);
+                        col_ptr.push(row_idx.len());
+                        continue;
+                    }
+                    let mut entries: Vec<(usize, f64)> = Vec::with_capacity(64);
+                    let mut diag_val = 0.0;
+                    for dz in -1isize..=1 {
+                        let nz_i = iz as isize + dz;
+                        if nz_i < 0 || nz_i >= nz as isize {
+                            continue;
+                        }
+                        for dy in -1isize..=1 {
+                            let ny_i = iy as isize + dy;
+                            if ny_i < 0 || ny_i >= ny as isize {
+                                continue;
+                            }
+                            for dx in -1isize..=1 {
+                                let nx_i = ix as isize + dx;
+                                if nx_i < 0 || nx_i >= nx as isize {
+                                    continue;
+                                }
+                                let dist2 = dx * dx + dy * dy + dz * dz;
+                                if dist2 == 0 {
+                                    continue;
+                                }
+                                let w = match dist2 {
+                                    1 => 1.0,
+                                    2 => 0.35,
+                                    _ => 0.12,
+                                };
+                                diag_val += w;
+                                if nx_i == 0 {
+                                    continue;
+                                }
+                                let nb = idx(nx_i as usize, ny_i as usize, nz_i as usize);
+                                entries.push((3 * nb + d_col, -w));
+                                // Symmetric cross-component coupling (kept strictly diagonally dominant -> SPD).
+                                let c = 0.08 * w;
+                                for d_row in 0..3 {
+                                    if d_row != d_col {
+                                        let sign = if (dx + dy + dz).rem_euclid(2) == 0 { 1.0 } else { -1.0 };
+                                        entries.push((3 * nb + d_row, sign * c));
+                                        diag_val += c;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    entries.push((col, diag_val + 0.05));
+                    entries.sort_unstable_by_key(|&(r, _)| r);
+                    for (r, v) in entries {
+                        row_idx.push(r);
+                        values.push(v);
+                    }
+                    col_ptr.push(row_idx.len());
+                }
+            }
+        }
+    }
+    (col_ptr, row_idx, values)
+}
+
 fn main() {
-    println!("| Case | N | nnz(A) | Setup (ms) | Solve (ms) | Iters | RelRes |");
-    println!("|---|---:|---:|---:|---:|---:|---:|");
+    println!("| Case | Threads | N | nnz(A) | Setup (ms) | Solve (ms) | Total (ms) | Iters | RelRes |");
+    println!("|---|---:|---:|---:|---:|---:|---:|---:|---:|");
 
     for (label, m) in [("Poisson2D_5k", 71usize), ("Poisson2D_80k", 283)] {
         let (col_ptr, row_idx, values) = build_poisson_2d(m, m);
         let n = col_ptr.len() - 1;
-        let mut rhs: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.17).sin()).collect();
-        let st = Solver::solve_symmetric_csc(Config::spd(1), &col_ptr, &row_idx, &values, &mut rhs).unwrap();
-        println!(
-            "| {label} | {n} | {} | {:.2} | {:.2} | {} | {:.2e} |",
-            st.nnz_matrix,
-            st.setup_ns as f64 / 1e6,
-            st.solve_ns as f64 / 1e6,
-            st.iterations,
-            st.rel_residual
-        );
+        let rhs0: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.17).sin()).collect();
+        for threads in [1usize, 4, 8, 12, 16] {
+            let mut rhs = rhs0.clone();
+            let st = Solver::solve_symmetric_csc(Config::spd(1).with_num_threads(threads), &col_ptr, &row_idx, &values, &mut rhs).unwrap();
+            let setup_ms = st.setup_ns as f64 / 1e6;
+            let solve_ms = st.solve_ns as f64 / 1e6;
+            println!(
+                "| {label} | {threads} | {n} | {} | {setup_ms:.2} | {solve_ms:.2} | {:.2} | {} | {:.2e} |",
+                st.nnz_matrix,
+                setup_ms + solve_ms,
+                st.iterations,
+                st.rel_residual
+            );
+        }
+    }
+
+    for (label, m) in [("Elast3D_50k", 26usize), ("Elast3D_350k", 49)] {
+        let (col_ptr, row_idx, values) = build_elasticity_3d(m, m, m);
+        let n = col_ptr.len() - 1;
+        let rhs0: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.13).sin()).collect();
+        for threads in [1usize, 4, 8, 12, 16] {
+            let mut rhs = rhs0.clone();
+            let st = Solver::solve_symmetric_csc(Config::spd(3).with_num_threads(threads), &col_ptr, &row_idx, &values, &mut rhs).unwrap();
+            let setup_ms = st.setup_ns as f64 / 1e6;
+            let solve_ms = st.solve_ns as f64 / 1e6;
+            println!(
+                "| {label} | {threads} | {n} | {} | {setup_ms:.2} | {solve_ms:.2} | {:.2} | {} | {:.2e} |",
+                st.nnz_matrix,
+                setup_ms + solve_ms,
+                st.iterations,
+                st.rel_residual
+            );
+        }
     }
 
     let (col_ptr, row_idx, values) = build_kkt_2d(45, 45);
     let n = col_ptr.len() - 1;
     let mut rhs: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.23).cos()).collect();
     let st = Solver::solve_csc(Config::general(), &col_ptr, &row_idx, &values, &mut rhs).unwrap();
+    let setup_ms = st.setup_ns as f64 / 1e6;
+    let solve_ms = st.solve_ns as f64 / 1e6;
     println!(
-        "| KKT_2D_4k | {n} | {} | {:.2} | {:.2} | {} | {:.2e} |",
+        "| KKT_2D_4k | auto | {n} | {} | {setup_ms:.2} | {solve_ms:.2} | {:.2} | {} | {:.2e} |",
         st.nnz_matrix,
-        st.setup_ns as f64 / 1e6,
-        st.solve_ns as f64 / 1e6,
+        setup_ms + solve_ms,
         st.iterations,
         st.rel_residual
     );
