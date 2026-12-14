@@ -1,6 +1,6 @@
 [package]
 name = "algebra_linear"
-version = "5.0.0"
+version = "5.0.1"
 edition = "2024"
 license = "BSD-3-Clause"
 description = "Pure-Rust BLAS, LAPACK, and iterative sparse linear solvers"

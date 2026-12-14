@@ -46,27 +46,98 @@ pub fn ddot(x: &[f64], y: &[f64]) -> f64 {
     x.iter().zip(y.iter()).map(|(a, b)| a * b).sum()
 }
 
-/// Euclidean norm `sqrt(x . x)` (dnrm2).
+/// Blue's three-accumulator Euclidean norm (LAPACK 3.12.1 `dnrm2.f90` / `dznrm2.f90`,
+/// Anderson 2017).
 ///
-/// Scaled to avoid overflow and underflow for very large or very small vectors,
-/// as the reference implementation is.
-pub fn dnrm2(x: &[f64]) -> f64 {
-    // Blue's scaling: find the largest magnitude first, then accumulate in units
-    // of it, so a vector of 1e200s does not overflow in the squares.
-    let mut scale = 0.0f64;
-    for &v in x {
-        let a = v.abs();
-        if a > scale {
-            scale = a;
+/// Every scaling constant is an exact power of two so rescaling adds zero rounding error,
+/// never overflows `1.0 / scale` on subnormals, and stays strictly normal across the full
+/// IEEE 754 `f64` range (from `f64::from_bits(1)` up to `f64::MAX`).
+struct BlueNorm {
+    abig: f64,
+    amed: f64,
+    asml: f64,
+    notbig: bool,
+}
+
+impl BlueNorm {
+    /// Small-magnitude threshold: `2^(-511) ≈ 1.49e-154` (`TSML^2 = f64::MIN_POSITIVE`).
+    const TSML: f64 = f64::from_bits((1023u64 - 511) << 52);
+    /// Large-magnitude threshold: `2^486 ≈ 2.00e146` (`TBIG^2 = 2^972`, 52 bits below `f64::MAX`).
+    const TBIG: f64 = f64::from_bits((1023u64 + 486) << 52);
+    /// Scale-up factor for `< TSML`: `2^564` so even `f64::from_bits(1) = 2^(-1074)` scales
+    /// to `2^(-510)`, whose square `2^(-1020)` is strictly normal (`> f64::MIN_POSITIVE`).
+    const SSML: f64 = f64::from_bits((1023u64 + 564) << 52);
+    /// Exact reciprocal of `SSML`: `2^(-564)` (strictly normal).
+    const INV_SSML: f64 = f64::from_bits((1023u64 - 564) << 52);
+    /// Scale-down factor for `> TBIG`: `2^(-538)` so `f64::MAX` scales below `2^486`.
+    const SBIG: f64 = f64::from_bits((1023u64 - 538) << 52);
+    /// Exact reciprocal of `SBIG`: `2^538` (strictly normal).
+    const INV_SBIG: f64 = f64::from_bits((1023u64 + 538) << 52);
+
+    #[inline]
+    fn new() -> Self {
+        Self {
+            abig: 0.0,
+            amed: 0.0,
+            asml: 0.0,
+            notbig: true,
         }
     }
-    if scale == 0.0 || !scale.is_finite() {
-        // All zeros, or a non-finite entry (which propagates as it should).
-        return x.iter().map(|v| v * v).sum::<f64>().sqrt();
+
+    #[inline]
+    fn push(&mut self, v: f64) {
+        let ax = v.abs();
+        if ax > Self::TBIG {
+            let s = ax * Self::SBIG;
+            self.abig += s * s;
+            self.notbig = false;
+        } else if ax < Self::TSML {
+            if self.notbig {
+                let s = ax * Self::SSML;
+                self.asml += s * s;
+            }
+        } else {
+            self.amed += ax * ax;
+        }
     }
-    let inv = 1.0 / scale;
-    let ss: f64 = x.iter().map(|v| (v * inv) * (v * inv)).sum();
-    scale * ss.sqrt()
+
+    #[inline]
+    fn finish(mut self) -> f64 {
+        if self.abig > 0.0 {
+            if self.amed > 0.0 || self.amed.is_nan() {
+                self.abig += (self.amed * Self::SBIG) * Self::SBIG;
+            }
+            self.abig.sqrt() * Self::INV_SBIG
+        } else if self.asml > 0.0 {
+            if self.amed > 0.0 || self.amed.is_nan() {
+                let amed_sqrt = self.amed.sqrt();
+                let asml_sqrt = self.asml.sqrt() * Self::INV_SSML;
+                let (ymin, ymax) = if asml_sqrt > amed_sqrt {
+                    (amed_sqrt, asml_sqrt)
+                } else {
+                    (asml_sqrt, amed_sqrt)
+                };
+                let ratio = ymin / ymax;
+                ymax * (1.0 + ratio * ratio).sqrt()
+            } else {
+                self.asml.sqrt() * Self::INV_SSML
+            }
+        } else {
+            self.amed.sqrt()
+        }
+    }
+}
+
+/// Euclidean norm `sqrt(x . x)` (dnrm2).
+///
+/// Uses Blue's three-accumulator scaling (LAPACK 3.12.1 `BLAS/SRC/dnrm2.f90`) so
+/// very large, very small, and subnormal vectors neither overflow nor underflow.
+pub fn dnrm2(x: &[f64]) -> f64 {
+    let mut acc = BlueNorm::new();
+    for &v in x {
+        acc.push(v);
+    }
+    acc.finish()
 }
 
 /// Index of the first entry with the largest absolute value (idamax).
@@ -695,16 +766,74 @@ mod tests {
 
     #[test]
     fn dnrm2_does_not_overflow_or_underflow() {
-        // A naive sum of squares overflows to infinity here.
+        // Verify Blue's power-of-two scaling constants are exact reciprocals and normal.
+        assert_eq!(BlueNorm::SSML * BlueNorm::INV_SSML, 1.0);
+        assert_eq!(BlueNorm::SBIG * BlueNorm::INV_SBIG, 1.0);
+        assert_eq!(BlueNorm::TSML * BlueNorm::TSML, f64::MIN_POSITIVE);
+
+        // Large values (~1e200 and ~1e308): naive sum-of-squares overflows and `1/scale` is subnormal.
         let big = vec![1e200, 1e200];
         let n = dnrm2(&big);
         assert!(n.is_finite(), "dnrm2 overflowed: {n}");
-        assert!((n / (1e200 * 2.0f64.sqrt()) - 1.0).abs() < 1e-12);
+        assert!((n / (1e200 * 2.0f64.sqrt()) - 1.0).abs() < 1e-14);
 
-        // ...and underflows to zero here.
-        let tiny = vec![1e-200, 1e-200];
-        let n = dnrm2(&tiny);
-        assert!(n > 0.0, "dnrm2 underflowed to zero");
+        let huge = [1.0e308, 1.0e308];
+        let n_huge = dnrm2(&huge);
+        assert!(n_huge.is_finite(), "dnrm2 overflowed at 1e308: {n_huge}");
+        assert!((n_huge / (1.0e308 * 2.0f64.sqrt()) - 1.0).abs() < 1e-14);
+        assert_eq!(dnrm2(&[f64::MAX]), f64::MAX);
+
+        // Small normal values (~1e-200): naive sum-of-squares underflows to zero.
+        let small = vec![1e-200, 1e-200];
+        let n = dnrm2(&small);
+        assert!((n / (1e-200 * 2.0f64.sqrt()) - 1.0).abs() < 1e-14);
+
+        // Subnormal values down to `f64::from_bits(1)`: `1.0 / scale` would overflow to `+Inf`.
+        let sub = f64::from_bits(1);
+        assert_eq!(dnrm2(&[sub]), sub);
+        assert_eq!(dnrm2(&[0.0, -sub, 0.0, 0.0]), sub);
+        assert_eq!(dlange('F', &[0.0, -sub, 0.0, 0.0], 2, 2), sub);
+        assert_eq!(dnrm2(&[3.0 * sub, 4.0 * sub]), 5.0 * sub);
+        assert_eq!(dnrm2(&[0.0, -0.0]), 0.0);
+
+        // Boundary crossings between Blue's three accumulators (small+med and med+big).
+        let tsml = BlueNorm::TSML;
+        let n_sm1 = dnrm2(&[tsml, 0.5 * tsml]);
+        assert!((n_sm1 / (tsml * 1.25f64.sqrt()) - 1.0).abs() < 1e-14);
+        let mut sm2 = vec![0.5 * tsml; 100]; // asml_sqrt = 5 * tsml > amed_sqrt = tsml
+        sm2.push(tsml);
+        let n_sm2 = dnrm2(&sm2);
+        assert!((n_sm2 / (tsml * 26.0f64.sqrt()) - 1.0).abs() < 1e-14);
+
+        let tbig = BlueNorm::TBIG;
+        let n_mb = dnrm2(&[2.0 * tbig, 0.5 * tbig]);
+        assert!((n_mb / (tbig * 4.25f64.sqrt()) - 1.0).abs() < 1e-14);
+        assert_eq!(dnrm2(&[1.0e300, sub]), 1.0e300);
+
+        // Non-finite propagation across every accumulator combination.
+        assert!(dnrm2(&[f64::INFINITY, 1.0]).is_infinite());
+        assert!(dnrm2(&[f64::NEG_INFINITY, 0.0]).is_infinite());
+        assert!(dnrm2(&[f64::NAN]).is_nan());
+        assert!(dnrm2(&[1.0, f64::NAN]).is_nan());
+        assert!(dnrm2(&[sub, f64::NAN]).is_nan());
+        assert!(dnrm2(&[1.0e308, f64::NAN]).is_nan());
+        assert!(dnrm2(&[f64::INFINITY, f64::NAN]).is_nan());
+
+        // Complex `dznrm2` and `zlange('F')` share the same scaling invariants.
+        let z_sub = [Complex64::new(0.0, 0.0), Complex64::new(3.0 * sub, -4.0 * sub)];
+        assert_eq!(dznrm2(&z_sub), 5.0 * sub);
+        assert_eq!(zlange('F', &z_sub, 2, 1), 5.0 * sub);
+
+        let z_big = [Complex64::new(1e200, 1e200)];
+        let nz_big = zlange('F', &z_big, 1, 1);
+        assert!(nz_big.is_finite() && (nz_big / (1e200 * 2.0f64.sqrt()) - 1.0).abs() < 1e-14);
+
+        let z_tiny = [Complex64::new(1e-200, -1e-200)];
+        let nz_tiny = zlange('F', &z_tiny, 1, 1);
+        assert!((nz_tiny / (1e-200 * 2.0f64.sqrt()) - 1.0).abs() < 1e-14);
+
+        assert!(dznrm2(&[Complex64::new(1.0, f64::NAN)]).is_nan());
+        assert!(dznrm2(&[Complex64::new(f64::INFINITY, 0.0)]).is_infinite());
     }
 
     #[test]
@@ -943,21 +1072,16 @@ pub fn zcopy(x: &[Complex64], y: &mut [Complex64]) {
 }
 
 /// Euclidean norm of a complex vector (dznrm2), which is real.
+///
+/// Uses Blue's three-accumulator scaling over real and imaginary parts
+/// (LAPACK 3.12.1 `BLAS/SRC/dznrm2.f90`).
 pub fn dznrm2(x: &[Complex64]) -> f64 {
-    // Sum of squared moduli, scaled to avoid overflow as in dnrm2.
-    let mut scale = 0.0f64;
+    let mut acc = BlueNorm::new();
     for v in x {
-        let a = v.norm();
-        if a > scale {
-            scale = a;
-        }
+        acc.push(v.re);
+        acc.push(v.im);
     }
-    if scale == 0.0 || !scale.is_finite() {
-        return x.iter().map(|v| v.norm_sqr()).sum::<f64>().sqrt();
-    }
-    let inv = 1.0 / scale;
-    let ss: f64 = x.iter().map(|v| (v.norm() * inv) * (v.norm() * inv)).sum();
-    scale * ss.sqrt()
+    acc.finish()
 }
 
 /// `A := alpha * x * y^T + A` for complex vectors (zger, i.e. CBLAS's `zgeru`).
@@ -1198,11 +1322,7 @@ pub fn zlange(norm: char, a: &[Complex64], m: usize, n: usize) -> f64 {
             // Maximum row sum of moduli.
             (0..m).map(|i| (0..n).map(|j| a[i + j * m].norm()).sum::<f64>()).fold(0.0f64, f64::max)
         }
-        'F' | 'f' | 'E' | 'e' => {
-            // Frobenius: sqrt of the sum of squared moduli.
-            let sum: f64 = a.iter().map(|v| v.norm_sqr()).sum();
-            sum.sqrt()
-        }
+        'F' | 'f' | 'E' | 'e' => dznrm2(a),
         other => panic!("zlange: unrecognized norm '{other}'; expected one of 1, O, I, F, E, M"),
     }
 }
