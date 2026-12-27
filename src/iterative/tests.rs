@@ -2323,3 +2323,412 @@ fn complex_hpd_real_interior_couplings_and_sliding_scalar_band_detection() {
     assert!(st.amg_levels >= 2);
     assert!(complex_rel_residual_csc(&h_cp, &h_ri, &h_val, &b_h, &sol) < 1.0e-8);
 }
+
+#[test]
+fn minres_solves_symmetric_indefinite_core() {
+    // 2x2 symmetric indefinite zero-diagonal system: A = [[0, 1], [1, 0]].
+    let mut t = BTreeMap::new();
+    t.insert((0usize, 1usize), 1.0);
+    t.insert((1usize, 0usize), 1.0);
+    let (cp, ri, val) = triplets_to_csc(2, &t);
+    let b = [3.0, 5.0];
+    let x_true = [5.0, 3.0];
+
+    let mut solver = Solver::new(Config::minres());
+    assert_eq!(solver.config().method, Method::Minres);
+    assert_eq!(solver.config().preconditioner, Preconditioner::Identity);
+    assert_eq!(solver.config().rel_tol, 1.0e-10);
+    assert_eq!(solver.config().abs_tol, 1.0e-14);
+    assert_eq!(solver.config().max_iterations, 0);
+    assert!(!solver.config().equilibrate);
+    assert_eq!(solver.config().num_threads, 0);
+    solver.setup_symmetric_csc(&cp, &ri, &val).unwrap();
+    let mut x = vec![0.0; 2];
+    let st = solver.solve(&b, &mut x).unwrap();
+    assert!(st.converged);
+    assert!(st.iterations <= 2);
+    assert!(true_rel_residual_csc(&cp, &ri, &val, &b, &x) <= 1.0e-10);
+    assert!(rel_error(&x, &x_true) <= 1.0e-10);
+
+    // SPD 2D Poisson with the three allowed SPD preconditioners.
+    let (cp, ri, val) = build_poisson_2d(8, 8, 1.0, 1.0);
+    let (x_true, b) = manufactured_rhs_csc(&cp, &ri, &val);
+    for precond in [Preconditioner::Identity, Preconditioner::Jacobi, Preconditioner::Ssor { omega: 1.2 }] {
+        let cfg = Config {
+            preconditioner: precond,
+            ..Config::minres()
+        };
+        let mut solver = Solver::new(cfg);
+        solver.setup_symmetric_csc(&cp, &ri, &val).unwrap();
+        let mut x = vec![0.0; b.len()];
+        let st = solver.solve(&b, &mut x).unwrap_or_else(|e| panic!("{precond:?}: {e}"));
+        assert!(st.converged);
+        assert!(true_rel_residual_csc(&cp, &ri, &val, &b, &x) <= 1.0e-8, "{precond:?}");
+        assert!(rel_error(&x, &x_true) < 1.0e-6, "{precond:?}");
+    }
+
+    // Symmetric indefinite with positive diagonal: Jacobi and SSOR are SPD.
+    let mut t = BTreeMap::new();
+    t.insert((0usize, 0usize), 2.0);
+    t.insert((0usize, 1usize), 3.0);
+    t.insert((1usize, 0usize), 3.0);
+    t.insert((1usize, 1usize), 2.0);
+    let (cp, ri, val) = triplets_to_csc(2, &t);
+    let x_true = [1.0, -2.0];
+    let b = [-4.0, -1.0];
+    for precond in [Preconditioner::Jacobi, Preconditioner::Ssor { omega: 1.1 }] {
+        let cfg = Config {
+            preconditioner: precond,
+            ..Config::minres()
+        };
+        let mut solver = Solver::new(cfg);
+        solver.setup_symmetric_csc(&cp, &ri, &val).unwrap();
+        let mut x = vec![0.0; 2];
+        let st = solver.solve(&b, &mut x).unwrap();
+        assert!(st.converged);
+        assert!(true_rel_residual_csc(&cp, &ri, &val, &b, &x) <= 1.0e-10);
+        assert!(rel_error(&x, &x_true) <= 1.0e-10);
+    }
+
+    // Zero-diagonal KKT saddle point with Identity.
+    let (cp, ri, val) = build_kkt_saddle_point(3, 3, false);
+    let (x_true, b) = manufactured_rhs_csc(&cp, &ri, &val);
+    let mut solver = Solver::new(Config::minres());
+    solver.setup_symmetric_csc(&cp, &ri, &val).unwrap();
+    let mut x = vec![0.0; b.len()];
+    let st = solver.solve(&b, &mut x).unwrap();
+    assert!(st.converged);
+    assert!(st.iterations <= 2 * b.len());
+    assert!(true_rel_residual_csc(&cp, &ri, &val, &b, &x) <= 1.0e-8);
+    assert!(rel_error(&x, &x_true) < 1.0e-6);
+}
+
+#[test]
+fn minres_warm_start_reuse_and_equilibration() {
+    let mut t = BTreeMap::new();
+    t.insert((0usize, 1usize), 1.0);
+    t.insert((1usize, 0usize), 1.0);
+    let (cp, ri, val) = triplets_to_csc(2, &t);
+    let b = [3.0, 5.0];
+    let mut solver = Solver::new(Config::minres());
+    solver.setup_symmetric_csc(&cp, &ri, &val).unwrap();
+
+    // Exact warm start exits with zero iterations.
+    let mut x = vec![5.0, 3.0];
+    let st = solver.solve_warm(&b, &mut x).unwrap();
+    assert!(st.converged);
+    assert_eq!(st.iterations, 0);
+    assert!(st.rel_residual <= 1.0e-15);
+
+    // Reuse the same solver for a second right-hand side and in-place solve.
+    let b2 = [-2.0, 7.0];
+    let mut x2 = vec![0.0; 2];
+    let st2 = solver.solve(&b2, &mut x2).unwrap();
+    assert!(st2.converged);
+    assert!(true_rel_residual_csc(&cp, &ri, &val, &b2, &x2) <= 1.0e-10);
+    let mut in_place = b2.to_vec();
+    let st3 = solver.solve_in_place(&mut in_place).unwrap();
+    assert!(st3.converged);
+    assert!(true_rel_residual_csc(&cp, &ri, &val, &b2, &in_place) <= 1.0e-10);
+
+    // Symmetric diagonal equilibration rescues strongly scaled indefinite data.
+    let mut t = BTreeMap::new();
+    t.insert((0usize, 1usize), 1.0e8);
+    t.insert((1usize, 0usize), 1.0e8);
+    let (cp, ri, val) = triplets_to_csc(2, &t);
+    let b = [1.0e8, 2.0e8];
+    let mut solver = Solver::new(Config::minres().with_equilibration(true));
+    solver.setup_symmetric_csc(&cp, &ri, &val).unwrap();
+    let mut x = vec![0.0; 2];
+    let st = solver.solve(&b, &mut x).unwrap();
+    assert!(st.converged);
+    assert!(st.iterations <= 3);
+    assert!((x[0] - 2.0).abs() < 1.0e-12 && (x[1] - 1.0).abs() < 1.0e-12);
+    let true_res = true_rel_residual_csc(&cp, &ri, &val, &b, &x);
+    assert!(true_res <= 1.0e-10);
+    assert!((st.rel_residual - true_res).abs() <= 1.0e-10);
+}
+
+#[test]
+fn minres_hermitian_indefinite_and_error_paths() {
+    // 2x2 Hermitian indefinite zero-diagonal system.
+    let mut t = BTreeMap::new();
+    t.insert((0usize, 1usize), Complex64::new(1.0, 1.0));
+    t.insert((1usize, 0usize), Complex64::new(1.0, -1.0));
+    let (cp, ri, val) = complex_triplets_to_csc(2, &t);
+    let x_true = [Complex64::new(1.0, 2.0), Complex64::new(3.0, -1.0)];
+    let b = [Complex64::new(4.0, 2.0), Complex64::new(3.0, 1.0)];
+    let mut solver = Solver::new(Config::minres());
+    solver.setup_hermitian_csc(&cp, &ri, &val).unwrap();
+    let mut x = vec![Complex64::new(0.0, 0.0); 2];
+    let st = solver.solve_complex(&b, &mut x).unwrap();
+    assert!(st.converged);
+    assert!(complex_rel_residual_csc(&cp, &ri, &val, &b, &x) <= 1.0e-10);
+    for i in 0..2 {
+        assert!((x[i] - x_true[i]).norm() <= 1.0e-10);
+    }
+
+    // Disallowed preconditioners are rejected structurally.
+    let (cp, ri, val) = build_poisson_2d(4, 4, 1.0, 1.0);
+    for precond in [
+        Preconditioner::BlockJacobi { block_size: 1 },
+        Preconditioner::BlockJacobi { block_size: 2 },
+        Preconditioner::Ilu0,
+        Preconditioner::Ilut(IlutParams::default()),
+        Preconditioner::Amg(AmgParams::default()),
+        Preconditioner::Ras(RasParams::default()),
+        Preconditioner::AutoSpd,
+        Preconditioner::AutoGeneral,
+    ] {
+        let cfg = Config {
+            method: Method::Minres,
+            preconditioner: precond,
+            ..Config::default()
+        };
+        let mut solver = Solver::new(cfg);
+        assert!(matches!(solver.setup_symmetric_csc(&cp, &ri, &val), Err(Error::InvalidConfig(_))));
+    }
+
+    // General-matrix setup entries are rejected for MINRES.
+    let mut solver = Solver::new(Config::minres());
+    assert!(matches!(solver.setup_csc(&cp, &ri, &val), Err(Error::InvalidConfig(_))));
+    let mut solver = Solver::new(Config::minres());
+    assert!(matches!(solver.setup_csr(&cp, &ri, &val), Err(Error::InvalidConfig(_))));
+
+    // Jacobi/SSOR require a strictly positive diagonal for MINRES.
+    let mut t = BTreeMap::new();
+    t.insert((0usize, 0usize), -1.0);
+    t.insert((0usize, 1usize), 0.2);
+    t.insert((1usize, 0usize), 0.2);
+    t.insert((1usize, 1usize), 2.0);
+    let (cp_neg, ri_neg, val_neg) = triplets_to_csc(2, &t);
+    let mut t = BTreeMap::new();
+    t.insert((0usize, 1usize), 1.0);
+    t.insert((1usize, 0usize), 1.0);
+    let (cp_zero, ri_zero, val_zero) = triplets_to_csc(2, &t);
+    for precond in [Preconditioner::Jacobi, Preconditioner::Ssor { omega: 1.0 }] {
+        let mut solver = Solver::new(Config {
+            preconditioner: precond,
+            ..Config::minres()
+        });
+        assert!(matches!(
+            solver.setup_symmetric_csc(&cp_neg, &ri_neg, &val_neg),
+            Err(Error::InvalidConfig(_))
+        ));
+        let mut solver = Solver::new(Config {
+            preconditioner: precond,
+            ..Config::minres()
+        });
+        assert!(matches!(
+            solver.setup_symmetric_csc(&cp_zero, &ri_zero, &val_zero),
+            Err(Error::InvalidConfig(_))
+        ));
+    }
+
+    // Non-convergence reports NonConverged with the iteration count.
+    let (cp, ri, val) = build_poisson_2d(8, 8, 1.0, 1.0);
+    let (_, b) = manufactured_rhs_csc(&cp, &ri, &val);
+    let mut solver = Solver::new(Config::minres().with_max_iterations(1).with_rel_tol(1.0e-12).with_abs_tol(0.0));
+    solver.setup_symmetric_csc(&cp, &ri, &val).unwrap();
+    let mut x = vec![0.0; b.len()];
+    assert!(matches!(solver.solve(&b, &mut x), Err(Error::NonConverged { iterations: 1, .. })));
+
+    // Invariant subspace without meeting the target reports Breakdown.
+    let t = BTreeMap::new();
+    let (cp, ri, val) = triplets_to_csc(2, &t);
+    let mut solver = Solver::new(Config::minres());
+    solver.setup_symmetric_csc(&cp, &ri, &val).unwrap();
+    let mut x = vec![0.0; 2];
+    assert!(matches!(
+        solver.solve(&[1.0, 2.0], &mut x),
+        Err(Error::Breakdown { method: "MINRES", .. })
+    ));
+}
+
+#[test]
+fn minres_periodic_verification_inconsistent_breakdown_and_empty_systems() {
+    // Larger SPD Poisson with Identity requires more than one check interval (32 iterations).
+    let (cp, ri, val) = build_poisson_2d(16, 16, 1.0, 1.0);
+    let (x_true, b) = manufactured_rhs_csc(&cp, &ri, &val);
+    let mut solver = Solver::new(Config::minres());
+    solver.setup_symmetric_csc(&cp, &ri, &val).unwrap();
+    let mut x = vec![0.0; b.len()];
+    let st = solver.solve(&b, &mut x).unwrap();
+    assert!(st.converged);
+    assert!(st.iterations > 32);
+    assert!(true_rel_residual_csc(&cp, &ri, &val, &b, &x) <= 1.0e-8);
+    assert!(rel_error(&x, &x_true) < 1.0e-5);
+
+    // Symmetric singular consistent/inconsistent system: invariant subspace before target.
+    let mut t = BTreeMap::new();
+    t.insert((0usize, 0usize), 1.0);
+    let (cp_sing, ri_sing, val_sing) = triplets_to_csc(2, &t);
+    let mut solver = Solver::new(Config::minres());
+    solver.setup_symmetric_csc(&cp_sing, &ri_sing, &val_sing).unwrap();
+    let mut x = vec![0.0; 2];
+    assert!(matches!(
+        solver.solve(&[1.0, 1.0], &mut x),
+        Err(Error::Breakdown { method: "MINRES", .. })
+    ));
+
+    // Empty 0x0 matrix and zero right-hand side paths.
+    let mut empty = Solver::new(Config::minres());
+    empty.setup_symmetric_csc(&[0], &[], &[]).unwrap();
+    let st = empty.solve_in_place(&mut []).unwrap();
+    assert_eq!(st.iterations, 0);
+    assert!(st.converged);
+
+    let mut solver = Solver::new(Config::minres());
+    solver.setup_symmetric_csc(&cp_sing, &ri_sing, &val_sing).unwrap();
+    let mut x = vec![7.0; 2];
+    let st = solver.solve(&[0.0, 0.0], &mut x).unwrap();
+    assert_eq!(st.iterations, 0);
+    assert_eq!(st.rel_residual, 0.0);
+    assert!(x.iter().all(|&v| v == 0.0));
+}
+
+#[test]
+fn minres_candidate_check_failure_roundoff_and_breakdown_guards() {
+    // Preconditioner-scale mismatch: the M^{-1}-norm recurrence reaches the candidate threshold
+    // before the true Euclidean residual does, then the solver continues and converges.
+    let mut t = BTreeMap::new();
+    t.insert((0usize, 0usize), 1.0e8);
+    t.insert((0usize, 1usize), 1.0e-8);
+    t.insert((1usize, 0usize), 1.0e-8);
+    t.insert((1usize, 1usize), 1.0);
+    let (cp, ri, val) = triplets_to_csc(2, &t);
+    let mut solver = Solver::new(Config {
+        preconditioner: Preconditioner::Jacobi,
+        ..Config::minres()
+    });
+    solver.setup_symmetric_csc(&cp, &ri, &val).unwrap();
+    let b = [0.0, 1.0];
+    let mut x = vec![0.0; 2];
+    let st = solver.solve(&b, &mut x).unwrap();
+    assert!(st.converged);
+    assert!(true_rel_residual_csc(&cp, &ri, &val, &b, &x) <= 1.0e-12);
+    assert!((x[1] - 1.0).abs() <= 1.0e-10);
+
+    // Unreachable target below machine precision: accept the physical roundoff floor.
+    let (cp, ri, val) = build_poisson_2d(8, 8, 1.0, 1.0);
+    let (_, b) = manufactured_rhs_csc(&cp, &ri, &val);
+    let mut solver = Solver::new(Config::minres().with_rel_tol(1.0e-19).with_abs_tol(0.0));
+    solver.setup_symmetric_csc(&cp, &ri, &val).unwrap();
+    let mut x = vec![0.0; b.len()];
+    let st = solver.solve(&b, &mut x).unwrap();
+    assert!(st.converged);
+    assert!(true_rel_residual_csc(&cp, &ri, &val, &b, &x) <= 1.0e-12);
+
+    // Non-finite initial preconditioned inner product (overflowing dot product).
+    let mut t = BTreeMap::new();
+    t.insert((0usize, 0usize), 1.0);
+    t.insert((1usize, 1usize), 1.0);
+    let (cp_id, ri_id, val_id) = triplets_to_csc(2, &t);
+    let mut solver = Solver::new(Config::minres());
+    solver.setup_symmetric_csc(&cp_id, &ri_id, &val_id).unwrap();
+    let mut x = vec![0.0; 2];
+    assert!(matches!(
+        solver.solve(&[1.0e308, 1.0e308], &mut x),
+        Err(Error::Breakdown {
+            method: "MINRES",
+            iteration: 0
+        })
+    ));
+
+    // Non-finite Lanczos scalar alpha (overflowing Rayleigh quotient).
+    let mut t = BTreeMap::new();
+    t.insert((0usize, 0usize), 1.0e308);
+    t.insert((0usize, 1usize), 1.0e308);
+    t.insert((1usize, 0usize), 1.0e308);
+    t.insert((1usize, 1usize), 1.0e308);
+    let (cp_huge, ri_huge, val_huge) = triplets_to_csc(2, &t);
+    let mut solver = Solver::new(Config::minres());
+    solver.setup_symmetric_csc(&cp_huge, &ri_huge, &val_huge).unwrap();
+    let mut x = vec![0.0; 2];
+    assert!(matches!(
+        solver.solve(&[1.0, 1.0], &mut x),
+        Err(Error::Breakdown { method: "MINRES", .. })
+    ));
+
+    // Non-finite next Lanczos beta (overflowing residual dot product).
+    let mut t = BTreeMap::new();
+    t.insert((0usize, 0usize), 1.0e308);
+    t.insert((1usize, 1usize), 1.0e300);
+    let (cp_big, ri_big, val_big) = triplets_to_csc(2, &t);
+    let mut solver = Solver::new(Config::minres());
+    solver.setup_symmetric_csc(&cp_big, &ri_big, &val_big).unwrap();
+    let mut x = vec![0.0; 2];
+    assert!(matches!(
+        solver.solve(&[1.0, 1.0], &mut x),
+        Err(Error::Breakdown { method: "MINRES", .. })
+    ));
+}
+
+#[test]
+fn minres_reports_convergence_when_final_iteration_meets_tolerance() {
+    // 3x3 SPD matrix with highly scaled diagonal and Jacobi preconditioner.
+    let a = [
+        95395.44224619161,
+        -68.48585030867612,
+        -1838.1421639656096,
+        -68.48585030867612,
+        4.676247272137369,
+        -134.63395622292083,
+        -1838.1421639656094,
+        -134.63395622292083,
+        312128.31362256734,
+    ];
+    let mut t = BTreeMap::new();
+    for i in 0..3 {
+        for j in 0..3 {
+            t.insert((i, j), a[i * 3 + j]);
+        }
+    }
+    let (cp, ri, val) = triplets_to_csc(3, &t);
+    let b = [-0.04944189824163914, -0.0008661225438117981, -0.8304063049145043];
+    let mut solver = Solver::new(Config {
+        preconditioner: Preconditioner::Jacobi,
+        rel_tol: 1.0e-2,
+        abs_tol: 0.0,
+        max_iterations: 2,
+        ..Config::minres()
+    });
+    solver.setup_symmetric_csc(&cp, &ri, &val).unwrap();
+    let mut x = vec![0.0; 3];
+    let st = solver.solve(&b, &mut x).unwrap();
+    assert!(st.converged);
+    assert!(true_rel_residual_csc(&cp, &ri, &val, &b, &x) <= 1.0e-2);
+}
+
+#[test]
+fn minres_parallel_kernels_match_single_thread_and_stay_deterministic() {
+    // Two distinct eigenvalues make MINRES converge in two iterations while the vector
+    // length exceeds the parallel threshold for normalization/direction/residual kernels.
+    let n = 70_000;
+    let mut cp = Vec::with_capacity(n + 1);
+    let mut ri = Vec::with_capacity(n);
+    let mut val = Vec::with_capacity(n);
+    cp.push(0);
+    for i in 0..n {
+        ri.push(i);
+        val.push(if i % 2 == 0 { 1.0 } else { 2.0 });
+        cp.push(i + 1);
+    }
+    let b: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.13).sin() + 0.5).collect();
+    let expected: Vec<f64> = (0..n).map(|i| b[i] / if i % 2 == 0 { 1.0 } else { 2.0 }).collect();
+
+    let solve = |threads: usize| {
+        let mut solver = Solver::new(Config::minres().with_num_threads(threads));
+        solver.setup_symmetric_csc(&cp, &ri, &val).unwrap();
+        let mut x = vec![0.0; n];
+        let st = solver.solve(&b, &mut x).unwrap();
+        (st.iterations, x)
+    };
+    let (it1, x1) = solve(1);
+    let (it2, x2) = solve(2);
+    assert!(it1 <= 3);
+    assert_eq!(it1, it2);
+    assert!(rel_error(&x1, &x2) <= 1.0e-12);
+    assert!(rel_error(&x1, &expected) < 1.0e-10);
+    assert!(true_rel_residual_csc(&cp, &ri, &val, &b, &x1) <= 1.0e-10);
+}

@@ -14,6 +14,9 @@
 //!     DGKS reorthogonalization, and Givens rotations.
 //!   - [`Method::Fgmres`]: Flexible restarted GMRES(`m`) (Saad 1993 / Saad 2003 Algorithm 9.6)
 //!     storing preconditioned basis vectors directly.
+//!   - [`Method::Minres`]: Preconditioned MINRES (Paige & Saunders 1975) for symmetric
+//!     (possibly indefinite) systems with a fixed linear SPD preconditioner (`Identity`,
+//!     positive-diagonal `Jacobi`, or positive-diagonal `SSOR`).
 //! - **Preconditioners ([`Preconditioner`]):**
 //!   - [`Preconditioner::Identity`], [`Preconditioner::Jacobi`], [`Preconditioner::BlockJacobi`]
 //!     (`block_size = 2, 3`, ...), and [`Preconditioner::Ssor`].
@@ -33,6 +36,8 @@
 //! # References
 //!
 //! - Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM.
+//! - Paige, C. C. & Saunders, M. A. (1975). "Solution of Sparse Indefinite Systems of Linear
+//!   Equations", *SIAM J. Numer. Anal.* 12(4):617–629 (MINRES).
 //! - Saad, Y. (1993). "A Flexible Inner-Outer Preconditioned GMRES Algorithm",
 //!   *SIAM J. Sci. Comput.* 14(2):461–469.
 //! - Vaněk, P., Mandel, J., & Brezina, M. (1996). "Algebraic Multigrid by Smoothed Aggregation

@@ -14,7 +14,7 @@ target, including `wasm32-unknown-unknown`.
 |---|---|
 | `blas` | level 1–3: `dgemm` (+`tn`/`nt`/`tt`), `dgemv` (+trans), `ddot`, `dnrm2`, `dasum`, `idamax`, `daxpy`, `dlange`, `dger`, `dsyrk`, `dtrsv` (+transpose), `dtrsm`, and the complex twins `zgemm` (+transposes), `zgemv` (+trans), `zger`, `zherk`, `zsyrk`, `zaxpy`, `zscal`, `ztrsv` (+transpose), `ztrsm`, `dznrm2` |
 | `lapack` | drivers: `dgesv`, `dgetrf`, `dgetri`, `dpotrf`, `dsyev`, `dgesvd`, `dgeev` (+left vectors), `dggev`, and the complex `zgesv`, `zgetrf`, `zgetri`, `zpotrf`, `zheev`, `zgeev`, `zgesvd`, `zggev`, plus the auxiliary routines; the `TESTING/LIN` accuracy checkers and the `TESTING/MATGEN` families are test-only and are not compiled into the crate |
-| `iterative` | pure-Rust sparse iterative solvers (`Solver`, `Config`, `Stats`, `Error`) with `PCG`, right-preconditioned `BiCGSTAB`, and restarted `GMRES(m)` paired with `Identity`, `Jacobi`, `BlockJacobi` (`block_size = 2, 3`, ...), `Ssor`, `Ilu0`, pivoted `Ilut` (`ILUTP` with zero-diagonal saddle-point support), and deterministic block-aware Smoothed-Aggregation AMG (`Amg`) |
+| `iterative` | pure-Rust sparse iterative solvers (`Solver`, `Config`, `Stats`, `Error`) with `PCG`, `FCG(1)`, right-preconditioned `BiCGSTAB`, restarted `GMRES(m)`, `FGMRES(m)`, and `MINRES` paired with `Identity`, `Jacobi`, `BlockJacobi` (`block_size = 2, 3`, ...), `Ssor`, `Ilu0`, pivoted `Ilut` (`ILUTP` with zero-diagonal saddle-point support), `Ras`, and deterministic block-aware Smoothed-Aggregation AMG (`Amg`) |
 
 Not every BLAS or LAPACK routine is here: the dense port covers the drivers a
 numerical linear-algebra caller needs, and `iterative` covers large 2D/3D SPD,
@@ -79,7 +79,8 @@ fn main() -> algebra_linear::iterative::Result<()> {
 - `Config::spd(block_size)` — `PCG + SA-AMG(block_size)` (`block_size = 1` for scalar PDEs, `2` or `3` for 2D/3D vector elasticity).
 - `Config::general()` — right-preconditioned `GMRES(50) + ILUTP` for non-symmetric and symmetric indefinite saddle-point (KKT) matrices.
 - `Config::pcg_block_jacobi(block_size)`, `Config::pcg_ssor(omega)`, `Config::bicgstab_ilu0()`.
-- `.with_equilibration(true)` — optional symmetric diagonal scaling (for `PCG`) or 3-pass Ruiz infinity-norm scaling (for `BiCGSTAB`/`GMRES`).
+- `Config::minres()` — preconditioned MINRES with `Identity` for symmetric (possibly indefinite) systems; change the public `preconditioner` field to positive-diagonal `Jacobi` or `SSOR`. Requires `setup_symmetric_csc` or `setup_hermitian_csc`.
+- `.with_equilibration(true)` — optional symmetric diagonal scaling (for `PCG`/`FCG`/`MINRES`) or 5-pass Ruiz infinity-norm scaling (for `BiCGSTAB`/`GMRES`/`FGMRES`).
 
 ## Performance
 
