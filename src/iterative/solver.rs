@@ -12,7 +12,9 @@ use std::time::Instant;
 use web_time::Instant;
 
 use super::error::{Error, Result};
-use super::krylov::{KrylovOutcome, KrylovWorkspace, Method, StoppingContext, solve_bicgstab, solve_fcg, solve_fgmres, solve_gmres, solve_pcg};
+use super::krylov::{
+    KrylovOutcome, KrylovWorkspace, Method, StoppingContext, solve_bicgstab, solve_fcg, solve_fgmres, solve_gmres, solve_minres, solve_pcg,
+};
 use super::matrix::{CscView, CsrMatrix, CsrView, norm2_par};
 use super::ordering::{mc64_lite_row_perm, rcm_ordering};
 use super::parallel::resolve_threads;
@@ -77,7 +79,7 @@ pub enum Preconditioner {
 /// Complete configuration for [`Solver`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Config {
-    /// Krylov iteration method (`Pcg`, `Fcg`, `BiCgStab`, `Gmres`, or `Fgmres`).
+    /// Krylov iteration method (`Pcg`, `Fcg`, `BiCgStab`, `Gmres`, `Fgmres`, or `Minres`).
     pub method: Method,
     /// Preconditioner applied inside the Krylov loop.
     pub preconditioner: Preconditioner,
@@ -89,7 +91,8 @@ pub struct Config {
     /// Maximum Krylov iterations (`0` selects an automatic cap `n.clamp(500, 5_000)`).
     pub max_iterations: usize,
     /// When `true`, forces matrix equilibration before preconditioning (symmetric diagonal scaling
-    /// for `Pcg`/`Fcg`; 5-pass Ruiz infinity-norm row/column scaling for `BiCgStab`/`Gmres`/`Fgmres`).
+    /// for `Pcg`/`Fcg`/`Minres`; 5-pass Ruiz infinity-norm row/column scaling for
+    /// `BiCgStab`/`Gmres`/`Fgmres`).
     /// Note that `AutoSpd` and `AutoGeneral` also enable equilibration automatically whenever
     /// matrix scaling ratios warrant it.
     pub equilibrate: bool,
@@ -206,6 +209,22 @@ impl Config {
         }
     }
 
+    /// Preconditioned MINRES (`Method::Minres`) with the identity preconditioner for symmetric,
+    /// possibly indefinite systems. Only `Identity`, positive-diagonal `Jacobi`, and positive-
+    /// diagonal `SSOR` preconditioners are valid with MINRES; `Jacobi`/`SSOR` are selected by
+    /// changing the public `preconditioner` field.
+    pub fn minres() -> Self {
+        Self {
+            method: Method::Minres,
+            preconditioner: Preconditioner::Identity,
+            rel_tol: 1.0e-10,
+            abs_tol: 1.0e-14,
+            max_iterations: 0,
+            equilibrate: false,
+            num_threads: 0,
+        }
+    }
+
     /// Right-preconditioned `BiCGSTAB` with `ILU(0)`.
     pub fn bicgstab_ilu0() -> Self {
         Self {
@@ -265,6 +284,14 @@ impl Config {
             if restart == 0 {
                 return Err(Error::InvalidConfig("GMRES restart must be >= 1"));
             }
+        }
+        if matches!(self.method, Method::Minres)
+            && !matches!(
+                self.preconditioner,
+                Preconditioner::Identity | Preconditioner::Jacobi | Preconditioner::Ssor { .. }
+            )
+        {
+            return Err(Error::InvalidConfig("MINRES supports only Identity, Jacobi, and SSOR preconditioners"));
         }
         Ok(())
     }
@@ -337,6 +364,7 @@ pub struct Solver {
     precond: Option<BuiltPrecond>,
     workspace: KrylovWorkspace,
     stats: Option<Stats>,
+    input_is_symmetric: bool,
 }
 
 impl Solver {
@@ -351,6 +379,7 @@ impl Solver {
             precond: None,
             workspace: KrylovWorkspace::default(),
             stats: None,
+            input_is_symmetric: false,
         }
     }
 
@@ -432,6 +461,7 @@ impl Solver {
     /// skip the transpose.
     pub fn setup_csc(&mut self, col_ptr: &[usize], row_idx: &[usize], values: &[f64]) -> Result<()> {
         self.config.validate()?;
+        self.input_is_symmetric = false;
         let start = Instant::now();
         let view = CscView::new(col_ptr, row_idx, values)?;
         let matrix = CsrMatrix::from_csc_view(view);
@@ -444,6 +474,7 @@ impl Solver {
     /// `(row_ptr, col_idx, values)`, saving the transpose pass and temporary workspace.
     pub fn setup_symmetric_csc(&mut self, col_ptr: &[usize], row_idx: &[usize], values: &[f64]) -> Result<()> {
         self.config.validate()?;
+        self.input_is_symmetric = true;
         let start = Instant::now();
         let view = CscView::new(col_ptr, row_idx, values)?;
         let matrix = CsrMatrix::from_symmetric_csc_view(view);
@@ -453,6 +484,7 @@ impl Solver {
     /// Sets up the solver directly from a square compressed sparse row (CSR) matrix.
     pub fn setup_csr(&mut self, row_ptr: &[usize], col_idx: &[usize], values: &[f64]) -> Result<()> {
         self.config.validate()?;
+        self.input_is_symmetric = false;
         let start = Instant::now();
         let view = CsrView::new(row_ptr, col_idx, values)?;
         let matrix = CsrMatrix::from_csr_view(view);
@@ -467,6 +499,7 @@ impl Solver {
     /// `2 * bw(A)` and avoiding split-ordering zero-diagonal blocks when `Re(a_{ii}) = 0`.
     pub fn setup_complex_csc(&mut self, col_ptr: &[usize], row_idx: &[usize], values: &[Complex64]) -> Result<()> {
         self.config.validate()?;
+        self.input_is_symmetric = false;
         let start = Instant::now();
         let matrix = CsrMatrix::from_complex_csc(col_ptr, row_idx, values)?;
         self.finish_setup(matrix, 2, start)
@@ -480,12 +513,16 @@ impl Solver {
     /// real SPD with nodal block size `2 * b`, enabling [`Config::auto_spd`] (`FCG(1) + SA-AMG`).
     pub fn setup_hermitian_csc(&mut self, col_ptr: &[usize], row_idx: &[usize], values: &[Complex64]) -> Result<()> {
         self.config.validate()?;
+        self.input_is_symmetric = true;
         let start = Instant::now();
         let matrix = CsrMatrix::from_hermitian_csc(col_ptr, row_idx, values)?;
         self.finish_setup(matrix, 2, start)
     }
 
     fn finish_setup(&mut self, mut matrix: CsrMatrix, min_block_size: usize, start: Instant) -> Result<()> {
+        if matches!(self.config.method, Method::Minres) && !self.input_is_symmetric {
+            return Err(Error::InvalidConfig("MINRES requires setup_symmetric_csc or setup_hermitian_csc"));
+        }
         let n = matrix.nrows;
         let threads = resolve_threads(self.config.num_threads);
         let profile = matrix.profile();
@@ -540,12 +577,16 @@ impl Solver {
                 other => {
                     if self.config.equilibrate {
                         let scales = match self.config.method {
-                            Method::Pcg | Method::Fcg => {
-                                let bs = match other {
-                                    Preconditioner::BlockJacobi { block_size } => block_size,
-                                    Preconditioner::Amg(p) if p.auto_block_size => matrix.detect_block_size_with_min(min_block_size),
-                                    Preconditioner::Amg(p) => p.block_size,
-                                    _ => min_block_size,
+                            Method::Pcg | Method::Fcg | Method::Minres => {
+                                let bs = if matches!(self.config.method, Method::Minres) {
+                                    1
+                                } else {
+                                    match other {
+                                        Preconditioner::BlockJacobi { block_size } => block_size,
+                                        Preconditioner::Amg(p) if p.auto_block_size => matrix.detect_block_size_with_min(min_block_size),
+                                        Preconditioner::Amg(p) => p.block_size,
+                                        _ => min_block_size,
+                                    }
                                 };
                                 let d = matrix.equilibrate_symmetric_block(bs);
                                 (d.clone(), d)
@@ -553,6 +594,14 @@ impl Solver {
                             Method::BiCgStab | Method::Gmres { .. } | Method::Fgmres { .. } => matrix.equilibrate_ruiz(5),
                         };
                         raw_scales = Some(scales);
+                    }
+                    if matches!(self.config.method, Method::Minres)
+                        && matches!(other, Preconditioner::Jacobi | Preconditioner::Ssor { .. })
+                        && matrix.extract_diagonal().iter().any(|&d| !d.is_finite() || d <= 0.0)
+                    {
+                        return Err(Error::InvalidConfig(
+                            "MINRES Jacobi/SSOR preconditioners require a strictly positive diagonal",
+                        ));
                     }
                     match other {
                         Preconditioner::Identity => BuiltPrecond::Identity(IdentityPrecond),
@@ -810,6 +859,7 @@ fn setup_auto_general(
             restart: if n > AUTO_RESTART_CLAMP_N { 25 } else { 50 },
         },
         Method::BiCgStab => Method::BiCgStab,
+        Method::Minres => unreachable!("MINRES cannot use automatic preconditioners"),
     };
 
     let did_equil = force_equilibrate || profile.needs_equilibration();
@@ -885,6 +935,7 @@ fn run_krylov(
         Method::Pcg => solve_pcg(matrix, op, rhs, x, ctx, max_iters, workspace, threads),
         Method::Fcg => solve_fcg(matrix, op, rhs, x, ctx, max_iters, workspace, threads),
         Method::BiCgStab => solve_bicgstab(matrix, op, rhs, x, ctx, max_iters, workspace, threads),
+        Method::Minres => solve_minres(matrix, op, rhs, x, ctx, max_iters, workspace, threads),
         Method::Gmres { restart } => solve_gmres(matrix, op, rhs, x, restart, ctx, max_iters, workspace, threads),
         Method::Fgmres { restart } => solve_fgmres(matrix, op, rhs, x, restart, ctx, max_iters, workspace, threads),
     }

@@ -1,4 +1,4 @@
-//! Krylov subspace iterative solvers: PCG, FCG(1), BiCGSTAB, restarted GMRES, and FGMRES.
+//! Krylov subspace iterative solvers: PCG, FCG(1), BiCGSTAB, restarted GMRES, FGMRES, and MINRES.
 //!
 //! Reference algorithms:
 //! - Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM:
@@ -12,6 +12,8 @@
 //!   (`FCG(1)` for variable/nonlinear SPD preconditioners such as K-cycle AMG).
 //! - Rigal, J. L. & Gaches, J. (1967). "On the Compatibility of a Given Solution with the Data
 //!   of a Linear System", *J. ACM* 14(3):543–548 (normwise backward error criterion).
+//! - Paige, C. C. & Saunders, M. A. (1975). "Solution of Sparse Indefinite Systems of Linear
+//!   Equations", *SIAM J. Numer. Anal.* 12(4):617–629 (preconditioned MINRES).
 //!
 //! Every Krylov driver verifies the true unscaled residual `||b - A x||_2 / ||b||_2` (and
 //! Rigal-Gaches backward error when hitting floating-point roundoff ceilings) before reporting
@@ -47,6 +49,9 @@ pub enum Method {
         /// Krylov subspace dimension before restart (typically `25` to `100`; default `50`).
         restart: usize,
     },
+    /// Preconditioned MINRES (Paige & Saunders 1975) for symmetric (possibly indefinite) systems
+    /// with a fixed linear symmetric positive-definite preconditioner.
+    Minres,
 }
 
 /// Unscaled stopping, equilibration-reversal, and IEEE-754 `f64` SpMV roundoff-ceiling parameters
@@ -178,6 +183,17 @@ pub(crate) struct KrylovWorkspace {
     gmres_sn: Vec<f64>,
     gmres_g: Vec<f64>,
     gmres_y: Vec<f64>,
+    y_prev: Vec<f64>,
+    y_cur: Vec<f64>,
+    z_cur: Vec<f64>,
+    w_prev2: Vec<f64>,
+    w_prev: Vec<f64>,
+    w_cur: Vec<f64>,
+    r_true: Vec<f64>,
+    p_cur: Vec<f64>,
+    aw_prev2: Vec<f64>,
+    aw_prev: Vec<f64>,
+    aw_cur: Vec<f64>,
     precond_scratch: Vec<f64>,
 }
 
@@ -188,6 +204,17 @@ impl KrylovWorkspace {
         self.z.resize(n, 0.0);
         self.p.resize(n, 0.0);
         self.q.resize(n, 0.0);
+        self.y_prev.clear();
+        self.y_cur.clear();
+        self.z_cur.clear();
+        self.w_prev2.clear();
+        self.w_prev.clear();
+        self.w_cur.clear();
+        self.r_true.clear();
+        self.p_cur.clear();
+        self.aw_prev2.clear();
+        self.aw_prev.clear();
+        self.aw_cur.clear();
         self.precond_scratch.resize(precond_scratch_len, 0.0);
 
         match method {
@@ -245,6 +272,32 @@ impl KrylovWorkspace {
                 self.gmres_g.resize(m + 1, 0.0);
                 self.gmres_y.resize(m, 0.0);
             }
+            Method::Minres => {
+                self.r_hat.clear();
+                self.s.clear();
+                self.t.clear();
+                self.y.clear();
+                self.gmres_v.clear();
+                self.gmres_z.clear();
+                self.gmres_h.clear();
+                self.gmres_cs.clear();
+                self.gmres_sn.clear();
+                self.gmres_g.clear();
+                self.gmres_y.clear();
+                self.y_prev.resize(n, 0.0);
+                self.y_cur.resize(n, 0.0);
+                self.z_cur.resize(n, 0.0);
+                self.w_prev2.resize(n, 0.0);
+                self.w_prev.resize(n, 0.0);
+                self.w_cur.resize(n, 0.0);
+                self.r_true.resize(n, 0.0);
+                self.p_cur.resize(n, 0.0);
+                self.aw_prev2.resize(n, 0.0);
+                self.aw_prev.resize(n, 0.0);
+                self.aw_cur.resize(n, 0.0);
+                self.z.clear();
+                self.p.clear();
+            }
         }
     }
 }
@@ -254,6 +307,313 @@ impl KrylovWorkspace {
 pub(crate) struct KrylovOutcome {
     pub(crate) iterations: usize,
     pub(crate) rel_residual: f64,
+}
+
+/// Computes MINRES search direction `w_k` and its matrix image `A w_k` in parallel.
+#[allow(clippy::too_many_arguments)]
+fn minres_directions_par(
+    z_cur: &[f64],
+    w_prev: &[f64],
+    w_prev2: &[f64],
+    p_cur: &[f64],
+    aw_prev: &[f64],
+    aw_prev2: &[f64],
+    a_k: f64,
+    b_k: f64,
+    inv_gamma: f64,
+    w_cur: &mut [f64],
+    aw_cur: &mut [f64],
+    threads: usize,
+) {
+    let n = w_cur.len();
+    let nt = effective_threads_for_len(n, threads);
+    if nt <= 1 {
+        for i in 0..n {
+            w_cur[i] = (z_cur[i] - a_k * w_prev[i] - b_k * w_prev2[i]) * inv_gamma;
+            aw_cur[i] = (p_cur[i] - a_k * aw_prev[i] - b_k * aw_prev2[i]) * inv_gamma;
+        }
+        return;
+    }
+    let ranges = aligned_ranges(n, nt, 64);
+    let _ = par_chunks_mut2_map(w_cur, &ranges, aw_cur, &ranges, |_idx, r0, r1, wc, awc| {
+        for i in 0..(r1 - r0) {
+            let j = r0 + i;
+            wc[i] = (z_cur[j] - a_k * w_prev[j] - b_k * w_prev2[j]) * inv_gamma;
+            awc[i] = (p_cur[j] - a_k * aw_prev[j] - b_k * aw_prev2[j]) * inv_gamma;
+        }
+    });
+}
+
+/// Updates the MINRES solution and running residual in parallel: `x += g w`, `r -= g Aw`.
+fn minres_update_x_residual_par(g_k: f64, w: &[f64], x: &mut [f64], aw: &[f64], residual: &mut [f64], threads: usize) {
+    let n = x.len();
+    let nt = effective_threads_for_len(n, threads);
+    if nt <= 1 {
+        for i in 0..n {
+            x[i] += g_k * w[i];
+            residual[i] -= g_k * aw[i];
+        }
+        return;
+    }
+    let ranges = aligned_ranges(n, nt, 64);
+    let _ = par_chunks_mut2_map(x, &ranges, residual, &ranges, |_idx, r0, r1, xc, rc| {
+        for i in 0..(r1 - r0) {
+            let j = r0 + i;
+            xc[i] += g_k * w[j];
+            rc[i] -= g_k * aw[j];
+        }
+    });
+}
+
+/// Normalizes the next Lanczos pair: `y_next = q * inv_beta`, `z_next_r = z_r * inv_beta`.
+fn minres_normalize_next_par(q: &[f64], y_next: &mut [f64], z_r: &mut [f64], inv_beta: f64, threads: usize) {
+    let n = y_next.len();
+    let nt = effective_threads_for_len(n, threads);
+    if nt <= 1 {
+        for i in 0..n {
+            y_next[i] = q[i] * inv_beta;
+            z_r[i] *= inv_beta;
+        }
+        return;
+    }
+    let ranges = aligned_ranges(n, nt, 64);
+    let _ = par_chunks_mut2_map(y_next, &ranges, z_r, &ranges, |_idx, r0, r1, yc, zc| {
+        for i in 0..(r1 - r0) {
+            let j = r0 + i;
+            yc[i] = q[j] * inv_beta;
+            zc[i] *= inv_beta;
+        }
+    });
+}
+
+/// Scales two vectors in place in parallel.
+fn minres_scale_pair_par(a: &mut [f64], b: &mut [f64], factor: f64, threads: usize) {
+    let n = a.len();
+    let nt = effective_threads_for_len(n, threads);
+    if nt <= 1 {
+        for v in a.iter_mut() {
+            *v *= factor;
+        }
+        for v in b.iter_mut() {
+            *v *= factor;
+        }
+        return;
+    }
+    let ranges = aligned_ranges(n, nt, 64);
+    let _ = par_chunks_mut2_map(a, &ranges, b, &ranges, |_idx, r0, r1, ac, bc| {
+        for i in 0..(r1 - r0) {
+            ac[i] *= factor;
+            bc[i] *= factor;
+        }
+    });
+}
+
+/// Runs preconditioned MINRES (`Method::Minres`) for symmetric (possibly indefinite) `A x = b`.
+///
+/// Reference: Paige, C. C. & Saunders, M. A. (1975), "Solution of Sparse Indefinite Systems
+/// of Linear Equations", *SIAM J. Numer. Anal.* 12(4):617–629.
+pub(crate) fn solve_minres(
+    a: &CsrMatrix,
+    precond: &dyn PrecondOp,
+    b: &[f64],
+    x: &mut [f64],
+    ctx: &StoppingContext<'_>,
+    max_iters: usize,
+    ws: &mut KrylovWorkspace,
+    threads: usize,
+) -> Result<KrylovOutcome> {
+    let b_scaled_norm = norm2_par(b, threads);
+    let scaled_target = ctx.initial_inner_tol(b_scaled_norm);
+
+    // Initial true residual in work coordinates.
+    a.residual_par(b, x, &mut ws.r_true, threads);
+    let r0_scaled = norm2_par(&ws.r_true, threads);
+    let r0_unscaled = ctx.unscaled_residual_norm(&ws.r_true, r0_scaled, threads);
+    if ctx.meets_target(r0_unscaled, r0_scaled, scaled_target) {
+        return Ok(KrylovOutcome {
+            iterations: 0,
+            rel_residual: r0_unscaled / ctx.b_norm_unscaled,
+        });
+    }
+
+    // First preconditioned Lanczos vector: z0 = M^{-1} r0, y0 = r0 / beta1, z0 /= beta1.
+    precond.apply(a, &ws.r_true, &mut ws.z_cur, &mut ws.precond_scratch, threads);
+    let beta1_sq = dot_par(&ws.r_true, &ws.z_cur, threads);
+    if !beta1_sq.is_finite() || beta1_sq <= 0.0 {
+        return Err(Error::Breakdown {
+            method: "MINRES",
+            iteration: 0,
+        });
+    }
+    let beta1 = beta1_sq.sqrt();
+    ws.y_cur.copy_from_slice(&ws.r_true);
+    ws.y_prev.fill(0.0);
+    ws.w_prev.fill(0.0);
+    ws.w_prev2.fill(0.0);
+    ws.aw_prev.fill(0.0);
+    ws.aw_prev2.fill(0.0);
+    let inv_beta1 = 1.0 / beta1;
+    minres_scale_pair_par(&mut ws.y_cur, &mut ws.z_cur, inv_beta1, threads);
+
+    const REFRESH_INTERVAL: usize = 16;
+    const BREAKDOWN_FACTOR: f64 = 32.0;
+    let floor_gate = (1.0e4 * ctx.target_unscaled).min(1.0e-5 * ctx.b_norm_unscaled);
+
+    let mut phi_bar = beta1;
+    let mut c_prev = 1.0;
+    let mut s_prev = 0.0;
+    let mut c_prev2 = 1.0;
+    let mut s_prev2 = 0.0;
+    let mut beta_k = 0.0;
+    let mut lanczos_scale: f64 = 0.0;
+    let mut stall = StallTracker::new();
+
+    for iter in 0..max_iters {
+        // Preconditioned Lanczos step:
+        // p = A z_k, alpha = z_k^T p, q = p - alpha y_k - beta_k y_{k-1},
+        // z_{k+1}^raw = M^{-1} q, beta_{k+1} = sqrt(q^T z_{k+1}^raw).
+        a.spmv_par(&ws.z_cur, &mut ws.q, threads);
+        ws.p_cur.copy_from_slice(&ws.q);
+        let alpha = dot_par(&ws.z_cur, &ws.q, threads);
+        if !alpha.is_finite() {
+            return Err(Error::Breakdown {
+                method: "MINRES",
+                iteration: iter,
+            });
+        }
+        axpy_par(-alpha, &ws.y_cur, &mut ws.q, threads);
+        if beta_k != 0.0 {
+            axpy_par(-beta_k, &ws.y_prev, &mut ws.q, threads);
+        }
+        precond.apply(a, &ws.q, &mut ws.r, &mut ws.precond_scratch, threads);
+        let beta_next_sq = dot_par(&ws.q, &ws.r, threads);
+        if !beta_next_sq.is_finite() {
+            return Err(Error::Breakdown {
+                method: "MINRES",
+                iteration: iter,
+            });
+        }
+        let beta_next = if beta_next_sq > 0.0 { beta_next_sq.sqrt() } else { 0.0 };
+        lanczos_scale = lanczos_scale.max(alpha.abs()).max(beta_next);
+        let beta_eff = if beta_next <= BREAKDOWN_FACTOR * f64::EPSILON * lanczos_scale {
+            0.0
+        } else {
+            beta_next
+        };
+        let invariant = beta_eff == 0.0;
+
+        // Givens QR of the tridiagonal projection (banded upper R):
+        // a_k = R_{k-1,k}, b_k = R_{k-2,k}, d_k = pre-rotation diagonal at row k.
+        let a_k = c_prev * c_prev2 * beta_k + s_prev * alpha;
+        let b_k = s_prev2 * beta_k;
+        let d_k = -s_prev * c_prev2 * beta_k + c_prev * alpha;
+        let gamma_k = d_k.hypot(beta_eff);
+        if !gamma_k.is_finite() || gamma_k == 0.0 {
+            return Err(Error::Breakdown {
+                method: "MINRES",
+                iteration: iter,
+            });
+        }
+        let c_k = d_k / gamma_k;
+        let s_k = beta_eff / gamma_k;
+        let g_k = c_k * phi_bar;
+        let phi_bar_new = -s_k * phi_bar;
+        let inv_gamma = 1.0 / gamma_k;
+
+        // Search direction w_k = (z_k - a_k w_{k-1} - b_k w_{k-2}) / gamma_k,
+        // its matrix image Aw_k = (p - a_k Aw_{k-1} - b_k Aw_{k-2}) / gamma_k,
+        // solution update x_k = x_{k-1} + g_k w_k, and running residual r_k = r_{k-1} - g_k Aw_k.
+        minres_directions_par(
+            &ws.z_cur,
+            &ws.w_prev,
+            &ws.w_prev2,
+            &ws.p_cur,
+            &ws.aw_prev,
+            &ws.aw_prev2,
+            a_k,
+            b_k,
+            inv_gamma,
+            &mut ws.w_cur,
+            &mut ws.aw_cur,
+            threads,
+        );
+        minres_update_x_residual_par(g_k, &ws.w_cur, x, &ws.aw_cur, &mut ws.r_true, threads);
+        std::mem::swap(&mut ws.w_prev2, &mut ws.w_prev);
+        std::mem::swap(&mut ws.w_prev, &mut ws.w_cur);
+        std::mem::swap(&mut ws.aw_prev2, &mut ws.aw_prev);
+        std::mem::swap(&mut ws.aw_prev, &mut ws.aw_cur);
+
+        c_prev2 = c_prev;
+        s_prev2 = s_prev;
+        c_prev = c_k;
+        s_prev = s_k;
+        phi_bar = phi_bar_new;
+
+        if invariant {
+            a.residual_par(b, x, &mut ws.r_true, threads);
+            let true_scaled = norm2_par(&ws.r_true, threads);
+            let true_unscaled = ctx.unscaled_residual_norm(&ws.r_true, true_scaled, threads);
+            if ctx.meets_target(true_unscaled, true_scaled, scaled_target) {
+                return Ok(KrylovOutcome {
+                    iterations: iter + 1,
+                    rel_residual: true_unscaled / ctx.b_norm_unscaled,
+                });
+            }
+            return Err(Error::Breakdown {
+                method: "MINRES",
+                iteration: iter,
+            });
+        }
+
+        // Check the running residual every iteration. Refresh it explicitly when it meets the
+        // target, approaches the roundoff gate, loses finiteness, or periodically to bound
+        // accumulated recurrence error.
+        let approx_scaled = norm2_par(&ws.r_true, threads);
+        let approx_unscaled = ctx.unscaled_residual_norm(&ws.r_true, approx_scaled, threads);
+        let is_last = iter + 1 == max_iters;
+        let must_refresh = is_last
+            || !approx_scaled.is_finite()
+            || !approx_unscaled.is_finite()
+            || ctx.meets_target(approx_unscaled, approx_scaled, scaled_target)
+            || approx_unscaled <= floor_gate
+            || (iter + 1) % REFRESH_INTERVAL == 0;
+        if must_refresh {
+            a.residual_par(b, x, &mut ws.r_true, threads);
+            let true_scaled = norm2_par(&ws.r_true, threads);
+            let true_unscaled = ctx.unscaled_residual_norm(&ws.r_true, true_scaled, threads);
+            if ctx.meets_target(true_unscaled, true_scaled, scaled_target) {
+                return Ok(KrylovOutcome {
+                    iterations: iter + 1,
+                    rel_residual: true_unscaled / ctx.b_norm_unscaled,
+                });
+            }
+            let (_, at_roundoff) = stall.record_and_check(ctx, a, x, true_unscaled, threads);
+            if at_roundoff {
+                return Ok(KrylovOutcome {
+                    iterations: iter + 1,
+                    rel_residual: true_unscaled / ctx.b_norm_unscaled,
+                });
+            }
+        }
+
+        // Normalize the next Lanczos vectors and rotate the rolling workspace buffers.
+        // ws.q holds y_{k+1} * beta_{k+1}; ws.r holds z_{k+1} * beta_{k+1}.
+        let inv_beta = 1.0 / beta_next;
+        minres_normalize_next_par(&ws.q, &mut ws.y_prev, &mut ws.r, inv_beta, threads);
+        std::mem::swap(&mut ws.y_prev, &mut ws.y_cur);
+        std::mem::swap(&mut ws.z_cur, &mut ws.r);
+        beta_k = beta_next;
+    }
+
+    // The last iteration is always explicitly verified above; recompute the true residual once
+    // more only for accurate NonConverged diagnostics when no convergence was detected.
+    a.residual_par(b, x, &mut ws.r_true, threads);
+    let final_scaled = norm2_par(&ws.r_true, threads);
+    let final_unscaled = ctx.unscaled_residual_norm(&ws.r_true, final_scaled, threads);
+    Err(Error::NonConverged {
+        iterations: max_iters,
+        rel_residual: final_unscaled / ctx.b_norm_unscaled,
+    })
 }
 
 /// Runs Preconditioned Conjugate Gradient (`Method::Pcg`) for SPD `A x = b`.

@@ -10,9 +10,9 @@
 //! * [`lapack`] — native dense LAPACK drivers (`dgesv`, `dgetrf`, `dgetri`, `dpotrf`, `dsyev`,
 //!   `dgesvd`, `dgeev`, `dggev`, and their complex twins).
 //! * [`iterative`] — pure-Rust iterative sparse linear solvers (`PCG`, `FCG(1)`, `BiCGSTAB`,
-//!   restarted `GMRES`, `FGMRES`) with Jacobi, Block-Jacobi, SSOR, `ILU(0)`, pivoted `ILUTP`,
-//!   parallel Restricted Additive Schwarz (`RAS`), and block-aware Smoothed-Aggregation AMG
-//!   (V/W/K-cycle) preconditioners, plus interleaved `2x2` complex system support.
+//!   restarted `GMRES`, `FGMRES`, `MINRES`) with Jacobi, Block-Jacobi, SSOR, `ILU(0)`, pivoted
+//!   `ILUTP`, parallel Restricted Additive Schwarz (`RAS`), and block-aware Smoothed-Aggregation
+//!   AMG (V/W/K-cycle) preconditioners, plus interleaved `2x2` complex system support.
 //!
 //! The C reference-parity harness (`dev_lapack.rs`, `parity.rs`) is feature-gated at the
 //! `src/` root and is never compiled into normal builds.
